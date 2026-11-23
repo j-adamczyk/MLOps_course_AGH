@@ -211,7 +211,7 @@ print("eval mode, the same embedding twice:", torch.allclose(first, second))
 In training mode, dropout zeroes random activations, so the same text gets a different embedding every
 time. So `eval()` is first of all a matter of correctness, and only then of speed.
 
-#### Exercise 1 (1 point)
+#### Exercise 1 (3 points)
 
 Measure the time of the batch of 32 texts (`batch`) in four settings:
 1. `encoder.train()`, gradients enabled
@@ -281,7 +281,7 @@ def padding_waste(batch_texts: list[str]) -> float:
 print(f"padding waste of the first batch: {padding_waste(texts[:32]):.1%}")
 ```
 
-#### Exercise 2 (1 point)
+#### Exercise 2 (3 points)
 
 1. Based on the profile above, which 3 operators take the most self CPU time? How much time does
    tokenization take, compared to the forward pass? Tip: look for the `tokenize` and `forward` rows in
@@ -350,7 +350,7 @@ Note that tensors created inside `torch.inference_mode()` are a different kind o
 tensors), and switching between them and normal tensors also triggers a recompilation. See the
 [torch.compiler docs](https://docs.pytorch.org/docs/stable/torch.compiler.html) for more details.
 
-#### Exercise 3 (1 point)
+#### Exercise 3 (3 points)
 
 1. Measure the compilation time (first call) and p50 of the batch of 32 texts for the eager and compiled
    encoder on CPU.
@@ -681,7 +681,7 @@ Many models on the Hugging Face Hub also come with ready ONNX files, including q
 [onnx folder](https://huggingface.co/sentence-transformers/multi-qa-mpnet-base-cos-v1/tree/main/onnx) of our
 model.
 
-#### Exercise 4 (1 point)
+#### Exercise 4 (3 points)
 
 1. Quantize the model again with `per_channel=True`. Compare the size, the batch p50, the cosine
    similarity to float32 and the top 5 results with the default quantization.
@@ -824,7 +824,7 @@ fine, but a server that keeps one cache per request quickly runs out of memory. 
 [vLLM](https://docs.vllm.ai/en/stable/) split the cache into small blocks and give them to requests as they
 grow (PagedAttention), which is the topic of the [LLMOps lab](../lab13/LAB_INSTRUCTION.md).
 
-#### Exercise 5 (1 point)
+#### Exercise 5 (3 points)
 
 1. Reload the model, so that it is not compiled, and measure TTFT, TPOT and tokens/s for 64 new tokens
    without the cache (`use_cache=False`), and with `DynamicCache` (the default). Then compile it and measure
@@ -920,7 +920,7 @@ For a few kB of token IDs, the difference is negligible. Pinned memory matters f
 images, and in data loaders (`DataLoader(..., pin_memory=True)`). See the
 [pinned memory tutorial](https://docs.pytorch.org/tutorials/intermediate/pinmem_nonblock.html) for details.
 
-#### Exercise 6 (1 point, optional)
+#### Exercise 6 (optional)
 
 1. Measure the batch of 32 texts on your GPU in `float32`, `float16`, `bfloat16` (if supported), and in
    `float32` with `torch.autocast(device_type=gpu.type, dtype=torch.float16)`. Report p50 and the cosine
@@ -929,6 +929,8 @@ images, and in data loaders (`DataLoader(..., pin_memory=True)`). See the
    mode and in `mode="reduce-overhead"`, for the `float16` model. On MPS: compare the `float16` model
    with and without `torch.compile`.
 3. Which precision would you choose for this model, and why?
+
+Bonus exercise, no points for it, do this if you want to.
 
 ```python
 ```
