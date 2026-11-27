@@ -4,18 +4,19 @@ version = "1.0.0"
 description = ""
 readme = "README.md"
 
-requires-python = ">=3.11"
+requires-python = "==3.12.*"
 
 dependencies = [
-    "datasets<4",
-    "evidently==0.6.7",
+    "datasets>=5.2",
+    "evidently==0.7.23",
     "jupyter",
-    "nannyml",
+    "mapie==1.6.0",
+    "matplotlib",
     "pandas",
-    "scikit-learn",
-    "sentence-transformers",
-    "transformers[torch]",
+    "river==0.27.0",
+    "ruff",
+    "scikit-learn>=1.9",
+    "sentence-transformers>=6.3",
+    "torch>=2.15",
+    "transformers>=5.23",
 ]
-
-[tool.uv]
-override-dependencies = ["kaleido>=1.0.0"]
