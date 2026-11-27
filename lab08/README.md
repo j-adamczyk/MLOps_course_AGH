@@ -4,6 +4,8 @@ This lab concerns monitoring ML models after deployment: checking the quality of
 drift in features and in text embeddings, explaining drift, and estimating and tracking model performance
 when labels arrive late or not at all.
 
+![The accuracy estimated from the model's confidence stays around 60% quarter after quarter, while the real accuracy drops to 13% in some quarters, and an alarm on the model's errors fires at the start of the first large drop](images/confidence_accuracy.svg)
+
 **Learning plan**
 1. What can be monitored and when:
    - inputs, predictions and performance
