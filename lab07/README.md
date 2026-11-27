@@ -4,6 +4,8 @@ This lab concerns optimizing models for inference: making them faster, smaller a
 production. We measure and profile first, and then optimize: compilation, ONNX Runtime, quantization, and,
 for language models, the KV cache.
 
+![Results from the lab: inference in training mode takes 1.81 s and with model.eval() and inference_mode 0.66 s; torch.compile is 1.4 times faster on one device and as fast as eager mode on another; int8 quantization shrinks the model from 437 MB to 110 MB with similarity 0.77 to the original, or 0.99 with one layer kept in float32; a small language model generates 20 tokens/s without a cache, 78 with a KV cache and 110 with a static cache and torch.compile](images/optimization_results.svg)
+
 **Learning plan**
 1. Measuring inference performance:
    - latency (p50, p95) and throughput, warmup and synchronization
