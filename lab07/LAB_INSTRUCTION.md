@@ -971,4 +971,4 @@ There are many more inference optimizations. A few worth knowing:
 ## Lab assessment
 
 Fill the code exercises in the Jupyter notebook, and send it with completed exercises and written comments
-in Markdown cells. Exercises 1-5 are worth 1 point each. Exercise 6 is optional.
+in Markdown cells.

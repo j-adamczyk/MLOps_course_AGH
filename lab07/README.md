@@ -32,7 +32,7 @@ The main part of the lab runs on CPU. Some exercises also use an NVIDIA GPU (CUD
 **Lab**
 
 See [lab instruction](LAB_INSTRUCTION.ipynb), also available as [Markdown](LAB_INSTRUCTION.md).
-Laboratory is worth 5 points.
+Laboratory is worth 15 points.
 
 **Homework**
 
