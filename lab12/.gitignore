@@ -1,2 +1,11 @@
+# secrets and local environment
 .env
-data
+.venv
+
+# caches
+__pycache__
+.pytest_cache
+.ruff_cache
+
+# IDE
+.idea

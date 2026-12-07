@@ -1,0 +1,202 @@
+# Local Airflow deployment for ML pipelines:
+# - Airflow: API server (with UI), scheduler, DAG processor, triggerer, Celery worker
+# - Postgres: Airflow metadata database + "bikes" source database
+# - Valkey: message broker, passes tasks from the scheduler to workers
+# - SeaweedFS: S3-compatible object storage, our data lake
+# - MLflow: experiment tracking and model registry
+#
+# All credentials here are fake and for local use only! In production, they
+# would come from a secrets manager, never from a file committed to Git.
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:3.4.0-python3.12
+  environment: &airflow-common-env
+    # --- Airflow configuration, AIRFLOW__{SECTION}__{KEY} overrides airflow.cfg
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__CELERY__BROKER_URL: redis://valkey:6379/0
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__WORKER_CONCURRENCY: "4"  # max tasks running at the same time on one worker
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "10"  # look for new DAG files every 10 seconds
+    AIRFLOW__CORE__FERNET_KEY: "Jj8Zk4n4Y3aP0uR2Zc1JvZ8aZxqf4o8WQ1l8J7nM2Kk="
+    AIRFLOW__API_AUTH__JWT_SECRET: "local-development-only-jwt-secret"
+
+    # --- isolated virtual environments for tasks: created with uv, with a cache
+    # of downloaded packages and of ready environments, shared by all workers
+    AIRFLOW__STANDARD__VENV_INSTALL_METHOD: uv
+    UV_CACHE_DIR: /opt/airflow/venv-cache/uv
+    UV_LINK_MODE: copy
+
+    # --- Airflow connections, AIRFLOW_CONN_{CONNECTION_ID}
+    AIRFLOW_CONN_BIKES_DB: postgresql://bikes:bikes@postgres:5432/bikes
+    AIRFLOW_CONN_AWS_DEFAULT: >-
+      {"conn_type": "aws", "login": "lab12", "password": "lab12-secret",
+      "extra": {"endpoint_url": "http://s3:8333", "region_name": "us-east-1"}}
+
+    # --- environment for ML code (not Airflow-specific)
+    PYTHONPATH: /opt/airflow/src
+    MLFLOW_TRACKING_URI: http://mlflow:5000
+    AWS_ACCESS_KEY_ID: lab12
+    AWS_SECRET_ACCESS_KEY: lab12-secret
+    AWS_ENDPOINT_URL: http://s3:8333
+    AWS_REGION: us-east-1
+    AWS_ALLOW_HTTP: "true"
+  volumes:
+    - ${DAGS_DIR:-./dags}:/opt/airflow/dags:ro
+    - ./src:/opt/airflow/src:ro
+    - airflow-logs:/opt/airflow/logs
+    - venv-cache:/opt/airflow/venv-cache
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+    valkey:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+      - ./data:/seed:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  valkey:
+    image: valkey/valkey:9
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  s3:
+    image: chrislusf/seaweedfs:4.56
+    # "mini" runs all SeaweedFS components in one process, and creates our bucket
+    command: mini -dir=/data -ip=s3 -ip.bind=0.0.0.0 -bucket=datalake
+    environment:
+      # keys of the S3 admin user
+      AWS_ACCESS_KEY_ID: lab12
+      AWS_SECRET_ACCESS_KEY: lab12-secret
+    ports:
+      - "127.0.0.1:8333:8333"   # S3 API
+      - "127.0.0.1:9001:12535"  # admin UI with file browser
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8333/healthz"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  aws:
+    # AWS CLI configured for our S3, started only on demand:
+    # docker compose run --rm aws s3 ls --recursive s3://datalake
+    image: amazon/aws-cli:2.43.3
+    profiles: ["tools"]
+    environment:
+      AWS_ACCESS_KEY_ID: lab12
+      AWS_SECRET_ACCESS_KEY: lab12-secret
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://s3:8333
+    depends_on:
+      s3:
+        condition: service_healthy
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.18.0
+    environment:
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"  # background jobs for LLM features, not needed here
+    command: >-
+      mlflow server --host 0.0.0.0 --port 5000 --workers 1
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --artifacts-destination /mlflow/artifacts
+      --allowed-hosts "mlflow:5000,localhost:5001,127.0.0.1:5001"
+    ports:
+      - "127.0.0.1:5001:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    # The image entrypoint migrates the database and creates the UI user (see variables
+    # below). Before that, we fix the owner of volumes shared by Airflow services.
+    user: "0:0"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        chown -R 50000:0 /opt/airflow/logs /opt/airflow/venv-cache
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: airflow
+      _AIRFLOW_WWW_USER_PASSWORD: airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    restart: unless-stopped
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    restart: unless-stopped
+
+  airflow-worker:
+    <<: *airflow-common
+    command: celery worker
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"  # needed for graceful shutdown of Celery workers
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-apiserver:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  s3-data:
+  mlflow-data:
+  airflow-logs:
+  venv-cache:

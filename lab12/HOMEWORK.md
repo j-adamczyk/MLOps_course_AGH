@@ -1,45 +1,57 @@
 # Laboratory 12 homework
 
-Homework is refactoring the code from Polars lab homework, i.e. NYC taxi data preparation.
-The goal is to build proper ML pipelines for gathering & preparing the dataset, and training the
-predictive model.
+In the lab, you orchestrated code written by someone else. Now you will build ML pipelines
+from scratch, for a larger dataset: NYC yellow taxi trips. We continue the task from the Polars
+lab homework, i.e. forecasting the daily number of taxi rides, and you can reuse your code from there.
 
-Deployment:
+Use the Docker Compose deployment from the lab, extending it where necessary. All rules from the lab
+apply: tasks are idempotent and use data intervals, XCom carries only small values and references,
+Airflow environment has no additional libraries, and there are no credentials in the code.
 
-1. Use Docker Compose for everything.
-2. Airflow should be based on the final lab configuration.
-3. Create appropriate S3 bucket(s) and use readable paths for all objects.
-4. Properly isolate workers, using virtual environments where necessary.
-5. Create an appropriate Postgres table for second DAG (see below).
+Each part is worth 1 point.
 
-First DAG should:
+**Data pipeline**, DAG running every month:
 
-1. Download the data in Parquet format and save on S3.
-2. Process the data with Polars, save processed dataset on S3.
-3. Use backfilling to get the data from last months (depending on your computing power, up to 12).
-4. The resulting dataset should have one row per day, with the target being the total number of taxi rides.
+1. Download [trip data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) for the month
+   of the data interval and save the Parquet file in S3. Use readable paths, partitioned by month.
+   Downloads fail from time to time, so set retries and a timeout appropriately.
+2. Process the data with Polars, in an isolated virtual environment. Clean the data, and aggregate
+   it to one row per day, with the total number of rides as the target, and at least 5 features
+   of your choice. Save the result in S3.
+3. Validate the processed data before other pipelines can use it, following the write-audit-publish
+   pattern. Design at least 5 checks. Note that raw files contain some rides with dates outside
+   of the given month.
+4. Run a backfill for at least 6 consecutive months, up to 12, depending on your hardware. Limit
+   the number of concurrent runs, so that downloading and processing fits in memory.
 
-Second DAG should:
+**Training pipeline**, DAG running every month:
 
-1. Fetch all data from S3, combine it, use the latest month for testing and previous ones for training.
-2. Train a few ML models from scikit-learn as parallel tasks, using the fan-out pattern. Those can be,
-   e.g., ridge regression, Random Forest, SVM. Perform some hyperparameter tuning for at least one model.
-   Save models on S3 temporarily and pass down the performance (mean absolute error, MAE) of the model.
-3. Add a task to select the best model when all finish training, using the fan-in pattern. Save the best
-   model to a separate file on S3 and delete other models.
-4. Log the performance of all models to an appropriate table in the second Postgres database: training
-   date, model name, training set size, test MAE.
+5. Wait for the data of the given month. Build datasets: the given month for testing, and all
+   previous months for training. Make sure that no data from the test month or later is used for training.
+6. Train at least 3 different models as parallel tasks, using dynamic task mapping. For at
+   least one of them, tune hyperparameters. Do not use test data for tuning.
+7. Log all models to MLflow: parameters, mean absolute error (MAE) on the test set, the model
+   itself, and information allowing to connect MLflow run with the Airflow DAG run.
+8. Select the best model, and compare it with the current production model on the same test set.
+   If it is better, register it in MLflow Model Registry and make it the new production model.
 
-You can use either class-based or TaskFlow API. Use appropriate operators, plugins, or Airflow
-functionalities as you see fit. For example:
+**Using the model and operations:**
 
-- you can use `BashOperator`, `HttpToS3Operator`, or `PythonOperator` to download the data
-- files from S3 can be downloaded with `boto3`, `s3fs`, or directly with Polars integration with `s3fs`
-- operations on S3 can use specialized operators
+9. Create a table for predictions in a Postgres database, using an initialization script. Add
+   an Airflow connection for it. Create a third DAG, which every month loads the current production
+   model, predicts the number of rides for each day of the given month, and saves predictions
+   with `PostgresHook`. Each row should contain the date, prediction, model version, and
+   the actual number of rides. Rerunning the DAG must not duplicate rows. Make sure that the model
+   used for a given month has not seen that month during training.
+10. Make pipelines reliable: set default arguments for retries and timeouts, add failure callbacks,
+    and write tests for all DAGs with pytest, checking at least import errors and your own
+    rules for DAG and task settings.
 
-Along code files, include screenshots of:
+Along with the code, include screenshots of:
 
-1. Both DAG graphs
-2. DAG executions
-3. Lists of files in S3 buckets
-4. Postgres table with ML models results
+1. Graphs of all DAGs.
+2. Lists of DAG runs after backfills.
+3. Files in S3.
+4. MLflow experiment and registered model versions.
+5. Postgres table with predictions.
+6. Passing tests.

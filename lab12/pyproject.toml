@@ -1,20 +1,25 @@
 [project]
-name = "MLOps_course_AGH_lab_02"
+name = "MLOps_course_AGH_lab_12"
 version = "1.0.0"
 description = ""
 readme = "README.md"
 
-requires-python = "==3.11.*"
+requires-python = "==3.12.*"
 
+# Local environment is used only for code completion in IDE and for testing DAGs.
+# Pipelines run in Docker, see compose.yaml.
 dependencies = [
-    "apache-airflow[celery,pandas,standard,uv]==3.1.5",
-    "cloudpickle",
-    "pandas",
-    "requests",
-    "twelvedata",
+    "apache-airflow==3.4.0",
+    "apache-airflow-providers-amazon",
+    "apache-airflow-providers-postgres",
+    "apache-airflow-providers-standard",
 ]
 
 [dependency-groups]
 dev = [
-    "ruff"
+    "pytest",
+    "ruff",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -2,744 +2,452 @@
 
 ## Introduction
 
-This lab will cover building pipelines and workflows for ML, a core element of MLOps.
-We will focus on [Apache Airflow](https://airflow.apache.org/), arguably the most popular
-open source workflow orchestrator.
+So far, we ran ML code by hand: a notebook, a script, a single command. In production, the same
+steps must run regularly, in the right order, on new data, without anyone watching, and when
+something breaks, we need to know what, why, and how to rerun only that part. This is the job of
+a **workflow orchestrator**. We will use [Apache Airflow](https://airflow.apache.org/), arguably
+the most popular open source one.
 
-## Local Airflow setup
+In this lab you work as an MLOps engineer at a bike sharing company. A data scientist built
+a model forecasting the hourly number of bike rentals, and gave you their code as a Python
+package (`src/bike_demand`). Your job is not to change the model, but to make it run reliably:
 
-Airflow, as a framework orchestrating the work of other operations and tools, itself runs
-a few processes. In local deployment mode:
+```mermaid
+flowchart LR
+    DB[(bikes database)] --> E[extract] --> V[validate] --> P[publish]
+    P --> S3[(S3 data lake)]
+    S3 --> D[build datasets] --> T1[train ridge] & T2[train random forest] & T3[train gradient boosting]
+    T1 & T2 & T3 --> B[select best] --> G{better than<br>production?}
+    G -- yes --> R[promote in MLflow]
+```
 
-- the scheduler process is just a regular Python process
-- the backend database is SQLite, just a single file
-- workers run as scheduler subprocesses
+The first three steps are the **ingestion pipeline**, the rest is the **training pipeline**.
+Both run every month.
 
-This aims to simplify local development and testing, but is not enough for a production
-environment. We will do that later.
+## Environment
 
-Create virtual environment via `uv sync` and activate it. Airflow is already added to the
-dependencies list. It is highly modular, so that the basic package is lightweight, relying
-on optional plugin packages.
-
-By default, Airflow uses the `~/airflow` directory to host its local files, and is configured
-through `airflow.cfg` file put there (or environment variables on launch). If it does not exist,
-it will be generated on the first run.
-
-Let's run it:
+Airflow is not a single program, but a set of cooperating services. Setting them up is mostly
+a one-time DevOps task, so the deployment is already prepared in `compose.yaml`. Start it:
 
 ```bash
-export AIRFLOW_HOME=`pwd`/airflow && airflow standalone
+docker compose up -d
 ```
 
-Airflow UI is available at http://localhost:8080/. However, it requires a password, which is
-automatically generated on the first launch in `simple_auth_manager_passwords.json.generated`
-file, next to `airflow/airflow.cfg`. A few key elements of that file are:
+The first start downloads a few GB of images. When it finishes, you have:
 
-- `dags_folder` - where Airflow reads DAG (pipeline) definitions from
-- `executor` - name of executors used, first one is the default
-- `load_examples` - whether to load some example DAGs, `False` for production environments
-- `fernet_key` - encryption key for keeping secrets in the Airflow database,
-  using [Fernet algorithm](https://airflow.apache.org/docs/apache-airflow/stable/security/secrets/fernet.html)
-- `xcom_backend` - backend used by XCom to pass data between tasks, by default local file system
-- `sql_alchemy_conn` - connection string to the database
-- `port` - port for UI server, by default 8080
+| Service                 | Role                                                                      | Address                                                                    |
+|-------------------------|---------------------------------------------------------------------------|----------------------------------------------------------------------------|
+| `airflow-apiserver`     | Airflow UI and API                                                        | http://localhost:8080, user `airflow`, password `airflow`                  |
+| `airflow-scheduler`     | decides which tasks should run now                                        |                                                                            |
+| `airflow-dag-processor` | reads pipeline definitions from `dags` directory                          |                                                                            |
+| `airflow-worker`        | executes tasks, we can have many of them                                  |                                                                            |
+| `airflow-triggerer`     | cheaply waits for external events                                         |                                                                            |
+| `valkey`                | message broker, queue of tasks between scheduler and workers              |                                                                            |
+| `postgres`              | Airflow metadata database, and also `bikes` database, our data source     |                                                                            |
+| `s3`                    | [SeaweedFS](https://github.com/seaweedfs/seaweedfs), S3-compatible object storage, our data lake | http://localhost:9001/files?path=/buckets/datalake, file browser |
+| `mlflow`                | experiment tracking and model registry                                    | http://localhost:5001                                                      |
 
-Access the UI using the credentials from the file. Browse the example DAGs in the `Dags` tab, dwitch
-to list view for more compact listing. Find `example_python_operator` DAG and trigger (run) it manually,
-(upper right corner button). After execution, switch to the graph view in the upper left corner. Code
-for this DAG is
-available [on Airflow GitHub repository](https://github.com/trbs/airflow-examples/blob/master/dags/example_python_operator.py).
+Read through `compose.yaml`. A few decisions there are worth understanding, because they are
+what makes an Airflow deployment reasonable:
 
-![01_dags_list.png](images/01_dags_list.png)
+1. **Executor** decides where tasks run. We use `CeleryExecutor`: scheduler puts tasks on
+   a queue, and separate worker processes (possibly on many machines) pick them up. This is
+   the classic production setup, next to `KubernetesExecutor`, which starts a pod per task.
+   `LocalExecutor`, which runs tasks inside the scheduler, is fine only for small deployments.
+2. **Metadata database** is Postgres. Airflow stores there DAG runs, task states, and small
+   values passed between tasks. Default SQLite works only for demos.
+3. **Configuration** is done with `AIRFLOW__{SECTION}__{KEY}` environment variables, identical
+   for all services, so that they can never disagree.
+4. **Connections** to external systems are also defined in one place, as `AIRFLOW_CONN_{ID}`
+   variables: `bikes_db` and `aws_default`. Pipeline code refers only to those IDs and never
+   contains hosts or passwords. Here the values are fake and written in the file. In
+   production, they come from
+   a [secrets backend](https://airflow.apache.org/docs/apache-airflow/stable/security/secrets/secrets-backend/index.html),
+   like AWS Secrets Manager.
+5. **Image version** is pinned, and we do not install anything into it. More on that below.
 
-![02_example_dag.png](images/02_example_dag.png)
+Run the commands below to see the data source. It contains hourly rentals for 2011 and 2012.
 
-![03_dag_run.png](images/03_dag_run.png)
-
-Airflow metadata database is SQLite in this case, stored in `airflow/airflow.db` file. It is used to
-store DAG definitions (for pipeline versioning), storing metadata, and passing lightweight data between
-tasks via XComs mechanism.
-
-We won't be using example DAGs further, but our own in `dags` directory next to `airflow` directory.
-In `airflow.cfg`, set `load_examples = False`, modify `dags_folder` appropriately. Then delete
-`airflow.db` (containing saved DAGs), and restart Airflow.
-
-## Intro to building DAGs
-
-DAGs are built using **operators**, which are individual tasks that perform some action. They are
-either classes or functions, the latter known
-as [TaskFlow API](https://airflow.apache.org/docs/apache-airflow/stable/tutorial/taskflow.html).
-The choice is basically personal preference, class-based pipelines are older.
-
-[PythonOperator](https://airflow.apache.org/docs/apache-airflow-providers-standard/stable/operators/python.html)
-is used to run arbitrary Python code. In local mode, it shares the environment and libraries with scheduler.
-
-Create `dags` directory next to `airflow` directory (or wherever your `dags_folder` variable in config points to),
-and file `01_class_pipeline.py` there. Let's create a DAG and some operators there. Note that it **must** lie in
-the global module space to be discovered by Airflow.
-
-```python
-import pandas as pd
-import requests
-from airflow import DAG
-from airflow.providers.standard.operators.python import PythonOperator
-
-
-def get_data() -> dict:
-    print("Fetching data from API")
-
-    # New York temperature in 2025
-    url = "https://archive-api.open-meteo.com/v1/archive?latitude=40.7143&longitude=-74.006&start_date=2025-01-01&end_date=2025-12-31&hourly=temperature_2m&timezone=auto"
-
-    resp = requests.get(url)
-    resp.raise_for_status()
-
-    data = resp.json()
-    data = {
-        "time": data["hourly"]["time"],
-        "temperature": data["hourly"]["temperature_2m"],
-    }
-    return data
-
-
-def transform(data: dict) -> pd.DataFrame:
-    df = pd.DataFrame(data)
-    df["temperature"] = df["temperature"].clip(lower=-20, upper=50)
-    return df
-
-
-def save_data(df: pd.DataFrame) -> None:
-    print("Saving the data")
-    df.to_csv("data.csv", index=False)
-
-
-with DAG(dag_id="weather_data_classes_api"):
-    get_data_op = PythonOperator(task_id="get_data", python_callable=get_data)
-    transform_op = PythonOperator(
-        task_id="transform",
-        python_callable=transform,
-        op_kwargs={"data": get_data_op.output},
-    )
-    load_op = PythonOperator(
-        task_id="load", python_callable=save_data, op_kwargs={"df": transform_op.output}
-    )
-
-    get_data_op >> transform_op >> load_op
-
+```bash
+docker compose exec postgres psql -U bikes bikes -c "SELECT * FROM rentals LIMIT 5"
 ```
 
-Important elements:
+To use Airflow CLI, run it inside any Airflow container, e.g.:
 
-1. DAG can be
-   defined [in a few different ways](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html),
-   but a context manager like above is common. All operators defined inside are then
-   automatically added to the DAG.
-2. Python functions are defined independently of Airflow. They are only passed to
-   operator objects as callables, with their arguments passed explicitly via `op_kwargs`.
-3. Data is passed between operators via `output` attribute of the previous operator. This is known
-   as **XCom (cross-communication)**, serializing and deserializing data in between. By default, it
-   uses Airflow database (SQLite here), which is ok for lightweight objects, but not for heavy data.
-   We will improve upon this later.
-4. Logical flow is defined by chaining operators with `>>` operator. You can also use lists of operators
-   as inputs (fan-in, multiple dependencies) and outputs (fan-out, parallel execution).
+```bash
+docker compose exec airflow-scheduler airflow dags list
+```
 
-Run the DAG through UI. Note that the resulting file has been created in the project root - this is the
-working directory of Airflow scheduler process. Inspect tasks and their logs, notice how everything
-printed in the given task is organized separately per task.
+## First DAG
+
+Pipeline in Airflow is a **DAG** (directed acyclic graph) of **tasks**, defined in a Python file
+in `dags` directory. Open `dags/01_smoke_test.py`, which checks that all parts of our environment
+work together. It uses [TaskFlow API](https://airflow.apache.org/docs/apache-airflow/stable/tutorial/taskflow.html),
+where tasks are Python functions with `@task` decorator.
+
+In Airflow UI, open `smoke_test` DAG, turn it on with the toggle (new DAGs are paused), and
+run it with Trigger button. Look at the graph, and then at the logs and XCom values of each task.
+The first run takes about a minute, because `ml_environment` task prepares its environment.
+Trigger the DAG again and compare the duration.
+
+The file shows a few rules, which you should follow in all your DAGs:
+
+1. **DAG file is not a script.** Airflow imports it every 30 seconds to detect changes, so all
+   top-level code runs constantly. No heavy imports, database queries or API calls outside of task
+   functions. Calling a task function inside `@dag` function also does not run it, it only
+   builds the graph.
+2. **Tasks are isolated.** Each one runs as a separate process, maybe on a different machine,
+   maybe hours after the previous one. They cannot share variables or local files.
+3. **XCom is for small values.** Return value of a task is saved in the metadata database
+   and passed to downstream tasks as **XCom**. This is good for a file path, a row count,
+   or a metric, and terrible for a DataFrame. Data goes to a storage, and XCom carries only
+   a reference to it.
+4. **Use [hooks](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/connections.html#hooks)
+   for external systems.** `PostgresHook` and `S3Hook` take credentials from Airflow connections.
+5. **Keep heavy libraries out of the Airflow environment.** Airflow itself has hundreds of
+   dependencies, and installing ML libraries next to them ends in version conflicts and
+   breaks either Airflow or the model. In `smoke_test`, the value returned by `airflow_environment`
+   task shows that MLflow is not even installed there. Tasks which need ML libraries use
+   `@task.virtualenv`: Airflow creates a separate virtual environment with the given
+   requirements, runs the function there, and brings back the result. We configured it to
+   use `uv`, with a cache shared by all workers, which is why the second run was fast.
+   Note that this isolates only the libraries, not the resources. We will come back to this
+   in the section about the training pipeline.
+
+## Ingestion pipeline
+
+Every month, we want to copy new rentals from the database to the data lake, as a Parquet file.
+The training pipeline will read data only from there, and never from the production database.
+
+Since nobody inspects data in an automated pipeline, the pipeline has to do it itself. We will use
+a simple pattern known as **write-audit-publish**: save the new data to a staging area, validate it,
+and only then copy it to the place where other pipelines read from.
 
 ### Exercise 1 (1 point)
 
-Based on the [TaskFlow API tutorial](https://airflow.apache.org/docs/apache-airflow/stable/tutorial/taskflow.html#),
-rewrite the DAG above to use that instead of class-based operators. Write that in file `02_taskflow_pipeline.py`.
+Create `dags/02_bike_ingest.py` with DAG `bike_ingest`, with three tasks:
 
-Think which API you prefer. You can use either one for subsequent exercises and homework.
+1. `extract`
+   - reads from `rentals` table rows with `ts` inside the **data interval** of the run,
+     i.e. `data_interval_start <= ts < data_interval_end`
+   - saves them as Parquet to `staging/rentals/month=YYYY-MM/data.parquet` in `datalake` bucket
+   - returns the S3 key
+2. `validate`
+   - reads the file from the key returned by `extract`
+   - raises an exception if there are: no rows, missing values, duplicated timestamps,
+     timestamps outside the data interval, negative `rentals`, or rows where
+     `casual + registered != rentals`
+   - returns the same key
+3. `publish`
+   - copies the file to `raw/rentals/month=YYYY-MM/data.parquet`
 
-Note that Airflow refreshes DAGs (including getting new ones) by default every 5 minutes. You can control
-that with `refresh_interval` variable in configuration, or restart Airflow when you need.
-
-## Scheduling and backfilling
-
-One of the most powerful features of Airflow is **scheduling**, allowing you to run ML pipelines regularly.
-Further, you can configure **backfills** to
-
-This is configured primarily via `schedule` DAG parameter, which can generally be used in three modes:
-
-1. **Time-based:** run regularly based on a given timetable, such as
-   [cron expression](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/cron.html), e.g.
-   retrain ML model once a week.
-2. **Assert-aware:** run when the state of an external resource (asset) changes, e.g. new dataset appears in S3 bucket.
-3. **Event-based:**
-   using [triggers](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/deferring.html),
-   they execute code to check condition, e.g. enough new rows appear in a database table.
-
-The time-based option is the most commonly used. It can be easily combined with **backfilling** mechanism to
-run the pipeline for historical periods, e.g. to gather historical data from APIs. This mechanism uses
-`start_date` parameter to set the first execution date, and optionally `end_date` to set the last one.
-
-Airflow has been designed for ETL processes, which execute **at the end** of the given period. This means that
-with daily runs starting from `2025-01-01`, the first run will start on `2025-01-02` midnight. This is known
-as **data interval**, and in each run is available as `data_interval_start` and `data_interval_end` variables
-(as [Pendulum datetime objects](https://pendulum.eustace.io/docs/#introduction)).
-So the run logically scheduled for `data_interval_start` will actually run at `data_interval_end`, covering
-that time range.
-
-By "execution date" we mean the **logical date**. Using it as a primary reference point is a good practice
-and reduces confusion. Reference it instead of "current time" to avoid further problems. However, in general
-this is messy and arguably the most problematic part of Airflow.
-
-See more in
-Airflow docs on
-[execution date](https://airflow.apache.org/docs/apache-airflow/stable/faq.html#what-does-execution-date-mean),
-[data interval](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dag-run.html#data-interval),
-or [this StackOverflow answer](https://stackoverflow.com/a/65196624/9472066).
-
-Those values and
-other [context variables](https://airflow.apache.org/docs/apache-airflow/stable/templates-ref.html#variables)
-are accessed with **kwargs (class-based API) or
-through [TaskInstance parameter](https://airflow.apache.org/docs/apache-airflow/stable/templates-ref.html#accessing-airflow-context-variables-from-taskflow-tasks)
-(TaskFlow API). You can also pass individual parameters instead of whole `**kwargs` dictionary, which is
-often more explicit and a good practice if you use just 1 or 2 arguments.
-
-We will use [TwelveData API](https://twelvedata.com/) now, which has a high 1-minute resolution.
-Register there, get an API key, and put it in `.env` file in the project root as `TWELVEDATA_API_KEY`.
-Later we will improve on this using Airflow variables.
-
-Copy the code to file `03_scheduling.py`. DAGs start in the "stopped" state by default - turn it on
-in the DAGs list panel. Leave it running for a bit, you will see data from subsequent runs in `data.jsonl`.
+Use this DAG definition, which is explained in the next section:
 
 ```python
-import datetime
-import json
-import os
+from datetime import datetime
 
-import pendulum
-
-from airflow.providers.standard.operators.python import PythonOperator
-from dotenv import load_dotenv
-from twelvedata import TDClient
-
-from airflow import DAG
-
-load_dotenv()
+from airflow.sdk import dag, task
+from airflow.timetables.interval import CronDataIntervalTimetable
 
 
-def get_data(**kwargs) -> dict:
-    logical_date: pendulum.DateTime = kwargs["logical_date"]
-
-    td = TDClient(apikey=os.environ["TWELVEDATA_API_KEY"])
-
-    ts = td.exchange_rate(symbol="USD/EUR", date=logical_date.isoformat())
-    data = ts.as_json()
-    return data
-
-
-def save_data(data: dict) -> None:
-    print("Saving the data")
-
-    if not data:
-        raise ValueError("No data received")
-
-    with open("data.jsonl", "a+") as file:
-        file.write(json.dumps(data))
-        file.write("\n")
+@dag(
+    schedule=CronDataIntervalTimetable("0 0 1 * *", timezone="UTC"),  # monthly
+    start_date=datetime(2011, 1, 1),
+    end_date=datetime(2013, 1, 1),
+    catchup=False,
+    max_active_runs=4,
+    tags=["bikes"],
+)
+def bike_ingest():
+    ...
 
 
-with DAG(
-        dag_id="scheduling_dataset_gathering",
-        schedule=datetime.timedelta(minutes=1),
-) as dag:
-    get_data_op = PythonOperator(task_id="get_data", python_callable=get_data)
-    save_data_op = PythonOperator(
-        task_id="save_data",
-        python_callable=save_data,
-        op_kwargs={"data": get_data_op.output},
-    )
-
-    get_data_op >> save_data_op
-
+bike_ingest()
 ```
 
-[Catchup mechanism](https://airflow.apache.org/docs/apache-airflow/3.1.5/core-concepts/dag-run.html#catchup)
-in Airflow automatically runs the DAG for previous periods,
-while [backfill mechanism](https://airflow.apache.org/docs/apache-airflow/3.1.5/core-concepts/dag-run.html#backfill)
-runs it for given date range. This allows easy gathering of historical data for ML datasets. See
-[this blog post](https://medium.com/@seilylook95/understanding-the-difference-between-airflows-backfill-and-catchup-cf6e830588b8)
-for a detailed explanation of differences between backfilling and catchup.
+Hints:
 
-To use catchup, set `catchup=True` and `start_date` parameters in DAG definition. When you run the DAG,
-it will run with the given schedule from that date until current time, or `end_date` if you also set it.
+- To get the data interval, add arguments with those names and default `None` to the task
+  function, e.g. `def extract(data_interval_start=None, data_interval_end=None)`. Airflow fills
+  them in with [Pendulum](https://pendulum.eustace.io/) datetimes. The same works for
+  [other context variables](https://airflow.apache.org/docs/apache-airflow/stable/templates-ref.html#variables).
+- `PostgresHook(postgres_conn_id="bikes_db").get_df(sql, parameters={...})` returns Pandas
+  DataFrame. Use `%(name)s` placeholders in SQL, never string formatting.
+- `S3Hook(aws_conn_id="aws_default")` has `load_file_obj()`, `get_key()` and `copy_object()` methods.
+  When uploading, pass `replace=True`.
+- Pandas and PyArrow are available in the Airflow image, so you do not need a virtual environment here.
+  `df.to_parquet()` and `pd.read_parquet()` work with `io.BytesIO` buffers.
+- Timestamps in the table have no time zone, so compare them with `data_interval_start.naive()`.
 
-You can run backfills manually from the UI, or by using Airflow CLI, like:
+When you save the file, the DAG appears in UI within half a minute. If it does not, there is
+probably an error in the file. It is shown in UI as "Dag Import Errors", and by the command:
 
 ```bash
-airflow backfill create \
-  --dag-id backfilling_dataset_gathering \
-  --from-date 2025-01-01 \
-  --to-date 2025-01-31
+docker compose exec airflow-scheduler airflow dags list-import-errors
 ```
+
+Turn the DAG on, and run it for January 2011:
+
+```bash
+docker compose exec airflow-scheduler airflow backfill create \
+  --dag-id bike_ingest --from-date 2011-01-01 --to-date 2011-01-31
+```
+
+Check the result in SeaweedFS file browser, or list files from the command line:
+
+```bash
+docker compose run --rm aws s3 ls --recursive s3://datalake
+```
+
+## Scheduling, backfills, idempotency
+
+`schedule` parameter decides when a DAG runs. It can be a time-based
+[timetable](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html),
+like above, [an asset](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/asset-scheduling.html)
+(run when another pipeline updates given data), or `None` (run only when triggered).
+
+Pipelines processing data in batches work with **data intervals**. A monthly run for January
+processes data from January, so it can start only when January is over: the run with data
+interval from `2011-01-01` to `2011-02-01` starts on `2011-02-01`. Start of the interval is
+called **logical date**. Things to watch out for:
+
+1. **Never use current time in a task.** `datetime.now()` makes the result depend on when
+   the task happened to run. A retry next day, or a rerun next year, would process different data.
+   Everything should be derived from the data interval.
+2. **Timetable must be explicit.** Since Airflow 3, cron expression given as a string, like
+   `schedule="@monthly"`, creates runs with data interval of zero length, where
+   `data_interval_start == data_interval_end`. This is why we use `CronDataIntervalTimetable`.
+3. **Manually triggered runs get data interval based on the current date.** Here it would
+   be the previous month, for which we have no data. For historical periods use backfills.
+4. **Tasks must be idempotent.** Running a task twice for the same data interval must give
+   the same result as running it once. Tasks are run again all the time: automatic retries,
+   reruns after fixing a bug, backfills. Our `extract` overwrites a file whose name depends only on
+   the data interval, so it is safe. Appending rows to a file or `INSERT` to a table are not.
+
+When a new DAG is turned on, should it process all the periods from `start_date` until now?
+With `catchup=True`, Airflow creates all those runs automatically. This is often
+a surprise, e.g. hundreds of runs starting at once, so since Airflow 3 it is off by default.
+[Backfill](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/backfill.html)
+does the same explicitly, for a given range of dates, with a limit of concurrent runs.
+You can create it from CLI, like before, or from UI (Trigger button, Run Backfill option).
+This is how we get historical data for ML: write a pipeline for one period, and backfill it.
 
 ### Exercise 2 (1 point)
 
-Using [Open Meteo historical forecast API](https://open-meteo.com/en/docs/historical-forecast-api), gather
-daily New York weather forecast data for January 2025: min and max temperature
-(you can go over the last date).
-Remember to set a time zone in the API request. Save results as a CSV file. Use catchup in Airflow,
-which will automatically trigger the missing runs,
-and [delta time interval](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetable.html#crondataintervaltimetable)
-to run it every 7 days. Save the script as `04_backfilling.py`.
+1. Run a backfill of `bike_ingest` for the whole range of our data, 2011-01-01 to 2012-12-31.
+   Note that a DAG can have only one backfill running at a time.
+2. **One of the runs will fail.** This is intended: there is a data quality problem planted
+   in the source database, and your validation should detect it. If all runs succeeded, then
+   your `validate` task does not check everything from exercise 1.
+3. Find out what is wrong, using the task logs in UI. Note which tasks of that run have been
+   executed, and what is in `raw/` area of the data lake for that month.
+4. Fix the problem in `extract` task. We cannot fix the source database, it belongs to another team.
+5. Rerun only the failed run. Either clear the failed task in UI (select it and use Clear button),
+   or create the backfill again with `--reprocess-behavior failed` option.
+6. Check that you have 24 files in `raw/rentals/`.
+7. Check idempotency: note the size of the file for any month, clear the whole run for that
+   month in UI, and wait until it finishes. The file should be replaced by an identical one.
 
-Take care to avoid overlapping dates, as that would duplicate rows in the resulting dataset. Remember
-that you have `logical_date` variable available in `**kwargs`.
+Hint: run IDs of backfill runs contain the date when the run would normally start, i.e.
+the end of data interval. Run `backfill__2011-10-01` processes September. Look at the
+data interval of the run to avoid confusion.
 
-Such data is used, for example, to augment demand forecasting with weather information. Since for production
-deployment we would use forecasts, here we gather historical forecasts. We simulate the situation where
-we want to forecast every weekend to prepare for the next week. Thus, every week, we gather daily
-forecasts for the next week.
+## Training pipeline
 
-## Practical Airflow deployment
+The data scientist's package `src/bike_demand` is mounted in Airflow containers and importable
+in tasks. It reads data from the data lake and logs to MLflow, and gets their addresses and
+credentials from environment variables, so you do not need to configure anything. You need three modules:
 
-So far, we have been working with local, non-isolated Airflow installation. Now let's properly deploy
-it as a set of services, using Docker
-Compose. [Documentation recommends using Kubernetes](https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html)
-for full-scale production deployments, but Docker Compose works well locally.
+| Function                                                                          | What it does                                                                                                                                                             |
+|-----------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `bike_demand.data.build_datasets(test_start, test_end)`                           | Builds test set from period `[test_start, test_end)` and training set from all data **before** `test_start`. Dates are strings like `"2012-01-01"`. Returns a dictionary with paths `"train"` and `"test"`. |
+| `bike_demand.training.train_model(model_name, train_path, test_path, run_name)`   | Trains `"ridge"`, `"random_forest"` or `"gradient_boosting"`, logs it to MLflow. Returns a dictionary with `"model_name"`, `"test_mae"`, `"model_uri"`.                    |
+| `bike_demand.registry.evaluate_champion(test_path)`                               | Returns MAE of the current production model on the test set, or `None` if there is no production model.                                                                  |
+| `bike_demand.registry.promote(model_uri)`                                         | Registers the model in MLflow Model Registry and marks it as the production one, with `champion` alias. Returns the version number.                                       |
 
-We will also switch the executor from local, running tasks in scheduler subprocesses,
-to [Celery executor](https://airflow.apache.org/docs/apache-airflow-providers-celery/stable/celery_executor.html).
-It uses [Celery task queue](https://docs.celeryq.dev/en/stable/) and separate workers (Python processes)
-to run tasks, typically backed by Redis or RabbitMQ for message queueing.
+This code needs Polars, scikit-learn and MLflow, so it must run in a virtual environment.
+Copy `ML_ENV` configuration from `01_smoke_test.py`. A task is then a thin wrapper:
 
-A typical Airflow deployment stack includes:
+```python
+@task.virtualenv(**ML_ENV)
+def build_datasets(test_start: str, test_end: str) -> dict:
+    from bike_demand.data import build_datasets
 
-1. Airflow API web server, scheduler, DAG processor, and triggerer
-2. Postgres database for metadata
-3. Celery + Redis or RabbitMQ
-4. Airflow worker, based on Celery executor
-
-Create file `compose.yaml` in project root directory and copy the contents below there. This sets up
-the configuration described above. [Valkey](https://valkey.io/) is used as an open source Redis alternative,
-and it's also [much more scalable](https://valkey.io/blog/unlock-one-million-rps/) thanks to multithreading.
-[YAML anchors](https://support.atlassian.com/bitbucket-cloud/docs/yaml-anchors/) are used to share
-common configuration between services.
-
-```yaml
-# common configuration with anchor
-x-airflow-common: &airflow-common
-  build:
-    context: .
-    args:
-      AIRFLOW_IMAGE_NAME: apache/airflow:3.1.5-python3.11
-  env_file:
-    - .env
-  environment: &airflow-common-env
-    # DB and Celery executor
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
-    AIRFLOW__CELERY__BROKER_URL: redis://:@valkey:6379/0
-    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres/airflow
-
-    # a few general settings
-    AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
-    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
-    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-apiserver:8080/execution/"
-    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
-    AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "10"
-
-    # fake security for local setup, load this from .env or remote secret backend in production!
-    AIRFLOW__CORE__FERNET_KEY: "Jj8Zk4n4Y3aP0uR2Zc1JvZ8aZxqf4o8WQ1l8J7nM2Kk"
-    AIRFLOW__API__SECRET_KEY: "sv3N1i8Wwu9W6IsUvcDjCg=="
-    AIRFLOW__API_AUTH__JWT_SECRET: "sv3N1i8Wwu9W6IsUvcDjCg=="
-
-    # use uv + cache
-    AIRFLOW__STANDARD__VENV_INSTALL_METHOD: "uv"
-    UV_CACHE_DIR: /opt/airflow/.uv-cache
-
-  volumes:
-    # volumes to sync local environment and containers
-    - ./dags:/opt/airflow/dags
-    - ./logs:/opt/airflow/logs
-    - ./plugins:/opt/airflow/plugins
-    - ./config:/opt/airflow/config
-    - uv-cache:/opt/airflow/.uv-cache
-
-  user: "${AIRFLOW_UID:-50000}:0"
-  depends_on:
-    postgres:
-      condition: service_healthy
-    valkey:
-      condition: service_healthy
-
-services:
-  postgres:
-    image: postgres:17
-    environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: airflow
-    volumes:
-      - postgres-db-volume:/var/lib/postgresql/data
-    healthcheck:
-      test: [ "CMD", "pg_isready", "-U", "airflow" ]
-      interval: 10s
-      retries: 5
-    restart: always
-
-  valkey:
-    image: valkey/valkey:9
-    healthcheck:
-      test: [ "CMD", "valkey-cli", "ping" ]
-    restart: always
-
-  airflow-init:
-    <<: *airflow-common
-    environment:
-      <<: *airflow-common-env
-      _AIRFLOW_DB_MIGRATE: 'true'
-      _AIRFLOW_WWW_USER_CREATE: 'true'
-      _AIRFLOW_WWW_USER_USERNAME: airflow
-      _AIRFLOW_WWW_USER_PASSWORD: airflow
-      _PIP_ADDITIONAL_REQUIREMENTS: ''
-    user: "0:0"
-
-  airflow-apiserver:
-    <<: *airflow-common
-    command: api-server
-    ports:
-      - "8080:8080"
-    depends_on:
-      airflow-init:
-        condition: service_completed_successfully
-    restart: always
-
-  airflow-scheduler:
-    <<: *airflow-common
-    command: scheduler
-    depends_on:
-      airflow-init:
-        condition: service_completed_successfully
-    restart: always
-
-  airflow-worker:
-    <<: *airflow-common
-    command: celery worker
-    environment:
-      <<: *airflow-common-env
-      DUMB_INIT_SETSID: "0"
-      AIRFLOW__CELERY__WORKER_CONCURRENCY: "4"
-    depends_on:
-      airflow-apiserver:
-        condition: service_started
-      airflow-init:
-        condition: service_completed_successfully
-    restart: always
-
-  airflow-triggerer:
-    <<: *airflow-common
-    command: triggerer
-    depends_on:
-      airflow-init:
-        condition: service_completed_successfully
-    restart: always
-
-  airflow-dag-processor:
-    <<: *airflow-common
-    command: dag-processor
-    depends_on:
-      airflow-init:
-        condition: service_completed_successfully
-    restart: always
-
-volumes:
-  postgres-db-volume:
-  uv-cache:
-
+    return build_datasets(test_start, test_end)
 ```
 
-The code above uses Dockerfile to customize Airflow image with additional libraries common
-for all workers. Create `Dockerfile` file and copy the following context.
+Such a function is copied to another Python interpreter, where Airflow is not installed. Hence:
 
-```dockerfile
-ARG AIRFLOW_IMAGE_NAME=apache/airflow:3.1.5-python3.11
-FROM ${AIRFLOW_IMAGE_NAME}
+- imports must be inside the function, and it cannot use anything defined outside of it
+- it cannot receive Airflow context variables as arguments. Instead, pass values as strings with
+  [Jinja templates](https://airflow.apache.org/docs/apache-airflow/stable/templates-ref.html),
+  which Airflow renders before running the task:
 
-USER root
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
-
-WORKDIR /opt/airflow
-COPY pyproject.toml uv.lock ./
-RUN uv pip install --system pyproject.toml --group airflow_common
-
-USER airflow
-
+```python
+datasets = build_datasets(
+    test_start="{{ data_interval_start | ds }}",  # e.g. "2012-01-01"
+    test_end="{{ data_interval_end | ds }}",
+)
 ```
 
-With this new setup, we can simplify `pyproject.toml` and dynamically install dependencies in
-DAG. Now the only things the workers share by default are libraries from `airflow_common` group,
-`requests` in the example below. It's a good practice to minimize the number of common dependencies,
-as this reduces conflicts and memory usage. We also
-need [Airflow extras](https://airflow.apache.org/docs/apache-airflow/stable/extra-packages-ref.html)
-to make it work with Postgres and Celery, as well as to use uv to install dependencies in Python
-venv operators.
+### Where does the ML code run?
 
-```toml
-[project]
-name = "MLOps_course_AGH_lab_02"
-version = "1.0.0"
-description = ""
-readme = "README.md"
+A virtual environment isolates **libraries, but not resources**. A `@task.virtualenv` task is still
+a subprocess of the Airflow worker which picked it up, so the training uses CPU and memory of that
+worker. Other Airflow services (scheduler, API server) are not affected, but other tasks on the
+same worker are: a worker limits the number of running tasks, not their memory, so one heavy training
+can crash the worker along with everything else running there. Our models train in a few seconds
+on a few thousand rows, so this is fine here. It would not be for a model training for hours or
+requiring a GPU. The options, from the simplest one:
 
-requires-python = "==3.11.*"
+| Approach                                                       | How it works                                                                                                                     | Limitations                                                                                                     |
+|----------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|
+| Virtual environment (`@task.virtualenv`), used in this lab     | Subprocess of the worker, with separate libraries.                                                                               | Shares hardware with the worker, no resource limits.                                                            |
+| Dedicated workers, with [Celery queues](https://airflow.apache.org/docs/apache-airflow-providers-celery/stable/celery_executor.html#queues) | Tasks with `queue="ml"` go only to workers started for that queue, e.g. on larger machines.                                      | Routes work to the right hardware, but still without limits for a single task. Those machines also run all the time. |
+| Container (`DockerOperator`, `@task.docker`)                   | Task runs in its own container, from an image with ML code. It gets memory and CPU limits, GPU, and its own system libraries.    | Workers need access to a Docker daemon, and an image has to be built and versioned. Still a single machine.     |
+| Kubernetes (`KubernetesPodOperator`, or `KubernetesExecutor`)  | Each task is a separate pod, with its own image and requested resources. Cluster adds and removes machines as needed.            | Requires a Kubernetes cluster.                                                                                  |
+| External service (SageMaker, AWS Batch, Databricks, Ray etc.)  | Task only submits a job and waits for the result, preferably as a deferrable operator, like our sensor. Airflow does no computation. | Another system to manage and pay for.                                                                           |
 
-dependencies = [
-    "apache-airflow[celery,postgres,standard,uv]==3.1.5",
-    "twelvedata",
-]
+The further down the list, the less work is done by Airflow itself. In large deployments, it is
+purely an orchestrator: it decides what should run, when, and in what order, and tracks the results,
+while the actual computation happens elsewhere. The pipeline structure stays the same in all
+cases, only the way of running a single task changes.
 
-[dependency-groups]
-dev = [
-    "ruff"
-]
-
-airflow_common = [
-    "apache-airflow[celery,postgres,standard,uv]==3.1.5",
-    "requests",
-]
-
-```
-
-Before we run Airflow, we also need to make sure that Docker can both read and write files
-in its volumes. Run the commands below to do so.
-
-```bash
-mkdir -p dags logs plugins config .uv_cache
-sudo chmod -R 777 logs dags plugins config .uv_cache
-```
-
-Now when you run `docker compose up`, a few things happen:
-
-- all services go up
-- their healthchecks are used to verify status
-- Airflow migrates the DB if necessary and start the webserver at `http://localhost:8080`
-- you log in with `airflow` user and password
-- all workers run as Python processes in Celery, sharing the same environment with `requests` installed
+Each month, the pipeline evaluates models on the newest month of data, and trains them on
+all the previous months. Note how `build_datasets` selects training data: **before the test period**,
+not "everything in the data lake". During a backfill, the run for January 2012 executes when
+the lake already contains the whole 2012. Reading everything would train the model on the future,
+and its evaluation would be worthless. This is the most common ML bug in backfilled pipelines.
 
 ### Exercise 3 (1 point)
 
-Create DAG `05_scheduling_with_venvs.py`, installing the `twelvedata` library dynamically in the
-appropriate task.
-Use [PythonVirtualenvOperator](https://airflow.apache.org/docs/apache-airflow-providers-standard/stable/operators/python.html#pythonvirtualenvoperator)
-to do so. Note that imports using dynamically installed libraries need to be inside the function,
-not at the top level.
+Create `dags/03_bike_training.py` with DAG `bike_training`. Use the same schedule as for ingestion,
+but with start date `2011-04-01`, so that the first run has 3 months of training data. Tasks:
 
-**Warning:** note that combining PythonVirtualenvOperator with Airflow context
-variables [is highly nontrivial](https://github.com/apache/airflow/issues/20974),
-since Airflow needs to pass data between two different Python interpreters.
+1. `wait_for_data` - both DAGs start at the same moment, so training must wait until ingestion
+   publishes the test month. A task which waits for a condition is called
+   a [sensor](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/sensors.html):
 
-Recommended setup is:
+   ```python
+   from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor
 
-- always explicitly use `cloudpickle` serializer
-- always add `pendulum` and `lazy_object_proxy` to requirements whenever you need access to Airflow context
-- pass `data_interval_start` parameter, not whole `**kwargs`
+   wait_for_data = S3KeySensor(
+       task_id="wait_for_data",
+       bucket_name="datalake",
+       bucket_key="raw/rentals/month={{ data_interval_start.strftime('%Y-%m') }}/data.parquet",
+       aws_conn_id="aws_default",
+       deferrable=True,  # wait in the triggerer, do not block a worker
+       poke_interval=30,
+       timeout=60 * 60,
+   )
+   ```
 
-## Object storage XCom backend
+   This is a classic operator, not a TaskFlow function. To set dependency between
+   tasks which do not pass data to each other, use `>>`, e.g. `wait_for_data >> datasets`.
+2. `build_datasets` - shown above.
+3. `train` - calls `train_model` and returns its result. It should run three times in parallel, once for
+   each model. Use [dynamic task mapping](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/dynamic-task-mapping.html):
+   `train.partial(...)` sets arguments common for all copies of the task, and `.expand(model_name=[...])`
+   creates a copy for each element of the list. Set `run_name` so that it contains the test month and model name.
+4. `select_best` - gets a list with results of all `train` tasks, and returns the one with
+   the lowest `test_mae`. This is plain Python, it does not need a virtual environment.
 
-When you return something from an Airflow function, it is stored
-using [XComs (cross-communications) mechanism](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/xcoms.html).
-It serializes and deserializes the data automatically, taking care of its location for you. By default,
-it stores it in the Airflow metadata database, e.g.
-as [Postgres binary blobs](https://www.postgresql.org/docs/7.4/jdbc-binary-data.html).
-However, this is inefficient for large objects and may even crash the database.
+Turn the DAG on and run a backfill just for April 2011. Then open MLflow, and see the runs
+in `bike-demand` experiment. Note how little goes through XCom: paths, names and one number per model.
 
-You can switch
-to [object storage XComs backend](https://airflow.apache.org/docs/apache-airflow-providers-common-io/stable/xcom_backend.html)
-to solve this problem. It uses object storage, such as AWS S3, for storing larger objects,
-and DB for smaller ones, like single Python variables.
+### Exercise 4 (1 point)
 
-For development purposes, [LocalStack](https://github.com/localstack/localstack) can be used to
-emulate AWS services. Install [LocalStack CLI](https://docs.localstack.cloud/aws/getting-started/installation/)
-and add its service to the Docker Compose setup:
+Training a model every month is not enough, something has to decide if the new model should
+replace the one in production. We will promote the new model only if it is better than
+the current one **on the same test data**, which is the newest month, unseen by both models.
 
-```yaml
-  localstack:
-    image: localstack/localstack
-    ports:
-      - "127.0.0.1:4566:4566"            # LocalStack Gateway
-      - "127.0.0.1:4510-4559:4510-4559"  # external services port range
-    environment:
-      SERVICES: "s3"  # just S3 service
-    volumes:
-      - localstack_data:/var/lib/localstack
-      - "/var/run/docker.sock:/var/run/docker.sock"
-      - ./localstack-init:/etc/localstack/init
-    healthcheck:
-      test: [ "CMD", "curl", "-fsS", "http://localhost:4566/_localstack/health" ]
-      interval: 10s
-      retries: 10
-    restart: always
-```
+1. Add tasks:
+   - `evaluate_champion` - calls the function with the same name
+   - `is_better_than_champion` - compares the result of `select_best` with MAE of the champion.
+     Use [`@task.short_circuit`](https://airflow.apache.org/docs/apache-airflow-providers-standard/stable/operators/python.html#shortcircuitoperator):
+     when such a task returns `False`, all downstream tasks are skipped. Remember that
+     there is no champion in the first run.
+   - `promote` - runs after `is_better_than_champion`, calls `promote` with the best model.
+2. Each run reads and may change the champion, so two runs executing at the same time, or in
+   the wrong order, would compare with a wrong model. Set `max_active_runs=1` in the DAG.
+3. Run a backfill for the remaining months, from 2011-05-01 to 2012-12-31. Add
+   `--max-active-runs 1`, as backfills have a separate limit. It takes a few minutes.
+4. In the meantime, watch the runs in Airflow UI, and models appearing in MLflow
+   (Model registry tab, `bike-demand` model).
+5. In which months was the new model not promoted? What is the final version of the champion?
 
-Further:
+Compare test MAE of models across months in MLflow. Error keeps changing, as the number of rentals
+grows and changes with seasons. This is why this model has to be retrained regularly, and why we
+automated it.
 
-1. Create `localstack-init/ready.d/01-create-buckets.sh` file
-   with [initialization hook](https://docs.localstack.cloud/aws/capabilities/config/initialization-hooks/),
-   content:
+## Reliable pipelines
 
-```bash
-#!/bin/sh
-set -e
+Pipelines run unattended, so we must assume that everything fails at some point: database
+is restarting, network drops, worker runs out of memory, or someone commits a typo.
 
-awslocal s3 mb s3://airflow-xcom || true
+Parameters common for all tasks in a DAG are set
+with [`default_args`](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html#default-arguments).
+The most important ones are:
 
-```
+- `retries`, `retry_delay`, `retry_exponential_backoff` - most failures of tasks which talk to external
+  systems are temporary, and retrying after a while fixes them. Note that the default `retry_delay`
+  is 5 minutes.
+- `execution_timeout` - a hanging task otherwise blocks a worker slot, and the whole pipeline, forever.
+- `on_failure_callback` - function called when a task fails. A failure nobody knows about is
+  the worst kind. In production, we would use a ready notifier for
+  [Slack](https://airflow.apache.org/docs/apache-airflow-providers-slack/stable/notifications/index.html),
+  email, PagerDuty etc.
 
-2. Make sure that it's executable:
-
-```bash
-chmod +x localstack-init/ready.d/01-create-buckets.sh
-```
-
-3. Add `localstack_data` to the global list of volumes in `compose.yaml`.
-4. Append `localstack` to `depends_on` section of common Airflow services.
-
-Now, when you rerun Docker Compose, LocalStack will have `airflow-xcom` S3 bucket ready.
-
-To interact with LocalStack, you use regular AWS CLI commands. However, you must point to the
-appropriate endpoint, `http://localhost:4566` in this case (since we expose port 4566).
-
-For example, listing buckets:
-
-```bash
-aws --endpoint-url=http://localhost:4566 s3 ls
-```
-
-Listing files in `airflow-xcom` bucket:
-
-```bash
-aws --endpoint-url=http://localhost:4566 s3 ls s3://airflow-xcom
-```
-
-At this point, we have a fully functioning local S3. We could
-use [Airflow S3 plugin](https://airflow.apache.org/docs/apache-airflow-providers-amazon/stable/operators/s3/s3.html)
-with it, or combine
-with [Airflow s3fs plugin](https://airflow.apache.org/docs/apache-airflow/stable/tutorial/objectstorage.html) to access
-S3 identically to local storage. Those options are useful in themselves, but now we will plug in this S3 bucket as
-XCom backend.
-
-This is controlled by environment variables. Add them to the Airflow common env in `compose.yaml`:
-
-```yaml
-    # set up LocalStack S3 as XCom backend
-    AIRFLOW__CORE__XCOM_BACKEND: "airflow.providers.common.io.xcom.backend.XComObjectStorageBackend"
-    AIRFLOW__COMMON_IO__XCOM_OBJECTSTORAGE_PATH: "s3://aws_default@airflow-xcom/xcom"
-    AIRFLOW__COMMON_IO__XCOM_OBJECTSTORAGE_THRESHOLD: "0"  # threshold 0 = all files are stored in S3
-
-    # URL-encoded fake AWS connection, we must set endpoint_url for LocalStack
-    AIRFLOW_CONN_AWS_DEFAULT: 'aws://test:test@?endpoint_url=http%3A%2F%2Flocalstack%3A4566&region_name=us-east-1'
-
-```
-
-Further, we need additional dependencies in `pyproject.toml`:
-
-- `s3fs` as an Airflow extra (written in `[]` after package name)
-- `apache-airflow-providers-amazon`
-
-[Providers in Airflow](https://airflow.apache.org/docs/apache-airflow-providers/) are plugins
-for external services, providing additional operators and capabilities. They are configured with
-[Connections](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/connections.html#), which
-are the focus of the next section.
-
-Run any of the previous DAGs again and list files in `airflow-xcom` bucket. You should
-
-#### Exercise 4 (1 point)
-
-1. Modify LocalStack to create another bucket `weather-data`.
-2. Create DAG `06_s3_integration.py` based on `01_class_pipeline.py`.
-   Use [s3fs Airflow integration](https://airflow.apache.org/docs/apache-airflow/stable/tutorial/objectstorage.html)
-   to store results in S3.
-3. Save results in S3 bucket as CSV. Note that the logical date should be part of the file name.
-
-### Connections, hooks, variables
-
-[Connections](https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/connections.html#)
-are used by Airflow to standardize connecting to external services. Those can be, e.g., API keys,
-AWS / GCP / Azure credentials, or database connection strings.
-
-Above, we defined
-the [AWS connection](https://airflow.apache.org/docs/apache-airflow-providers-amazon/stable/connections/aws.html),
-with value starting with `aws://`:
-
-```yaml
-AIRFLOW_CONN_AWS_DEFAULT: 'aws://test:test@?endpoint_url=http%3A%2F%2Flocalstack%3A4566&region_name=us-east-1'
-```
-
-Such connections are known
-as [environment variable connections](https://airflow.apache.org/docs/apache-airflow/stable/howto/connection.html#storing-connections-in-environment-variables)
-and are defined as `AIRFLOW_CONN_{connection_name}`.
-Unfortunately, they do not show up on Airflow UI, since they are dynamically computed. You can load their
-values from `.env` files
-or [secret backends](https://airflow.apache.org/docs/apache-airflow/stable/security/secrets/secrets-backend/index.html),
-such as AWS SSM Parameter Store.
-
-You can also set up
-connections [manually in the UI](https://airflow.apache.org/docs/apache-airflow/stable/howto/connection.html#storing-connections-in-the-database).
-They are also persistent and securely stored in the
-Airflow database, so for long-running Airflow installations they are a viable option.
-
-A similar and related concept
-are [Variables](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/variables.html).
-They are key-value pairs that can be used to store arbitrary data in Airflow metadata DB, and also
-can be encrypted using the Fernet key. You
-can [set them via UI](https://airflow.apache.org/docs/apache-airflow/stable/howto/variable.html),
-or using environment variables like `AIRFLOW_VAR_{VARIABLE_NAME}`. They are handy for securely
-storing API keys, for example. This can also be directly connected to the secrets backend, same
-as connections. This way, Airflow offers an easy-to-use abstraction layer.
-
-Example variable usage:
+DAGs are code, so they should be tested like code, before they reach production. The cheapest
+and most valuable test just loads all DAG files, without any Airflow services running:
 
 ```python
-from airflow.sdk import Variable
+from airflow.dag_processing.dagbag import DagBag
 
 
-def make_llm_embeddings(texts):
-    openai_api_key = Variable.get("OPENAI_API_KEY")
-    ...
-
+def test_dags_import_without_errors():
+    dag_bag = DagBag(dag_folder="dags")
+    assert dag_bag.import_errors == {}
+    assert "bike_ingest" in dag_bag.dags
 ```
 
-[Hooks](https://www.astronomer.io/docs/learn/what-is-a-hook) are an abstraction over services
-implemented in Airflow, directly using connections, implementing common operations. Using them
-is entirely optional, but they can simplify the code and make it more readable. For
-example, [S3Hook](https://airflow.apache.org/docs/apache-airflow/1.10.6/_api/airflow/hooks/S3_hook/index.html)
-simplifies S3 usage,
-while [PostgresHook](https://airflow.apache.org/docs/apache-airflow-providers-postgres/stable/_api/airflow/providers/postgres/hooks/postgres/index.html#airflow.providers.postgres.hooks.postgres.PostgresHook)
-wraps interactions with Postgres.
+It catches syntax errors, missing imports, cycles and duplicated task IDs. `dag_bag.dags` contains
+DAG objects, where you can check also your own rules, using e.g. `dag.tasks`, `dag.max_active_runs`,
+`task.retries`, `task.upstream_task_ids`.
 
-```python
-from airflow.providers.postgres.hooks.postgres import PostgresHook
+### Exercise 5 (1 point)
 
-POSTGRES_CONN_ID = "postgres_default"
+1. In both DAGs, add `default_args` with 2 retries, 10 seconds of retry delay with exponential backoff,
+   and 5 minutes of execution timeout.
+2. Retrying `validate` makes no sense, since the same data will fail again. Set `retries=0` for this task.
+3. Write a function `alert_on_failure(context)`, which prints a message with DAG ID, task ID and
+   data interval of the failed task. Add it as a failure callback of all tasks. `context["ti"]`
+   is the task instance, other keys are the same as context variables used before.
+4. Create local environment with `uv sync`. Create `tests/test_dags.py`, and write tests which check that:
+   - there are no import errors, and both DAGs exist
+   - all tasks, except `validate`, have at least 1 retry
+   - all tasks have execution timeout and failure callback
+   - `bike_training` has `max_active_runs` equal to 1
+5. Run tests with `uv run pytest`. Then break something on purpose, e.g. remove an import or
+   misspell a task argument, and check that tests detect it.
+6. Check how a failure looks like. Temporarily change the table name in the SQL query to a wrong one,
+   and run a backfill for a single month with `--reprocess-behavior completed` option, which reruns
+   also successful runs. Watch the retries of `extract` task in UI, with growing delays, and find
+   the alert in the log of its last attempt. Then restore the query, and rerun the failed run.
 
+Such tests are a natural part of a CI/CD pipeline, like the one from the previous lab: DAGs
+are tested on every pull request, and deployed to Airflow after merging.
 
-def load_dataset_from_table():
-    pg_hook = PostgresHook.get_hook(POSTGRES_CONN_ID)
-    df = pg_hook.get_df("SELECT * from historical_ratings")
-    ...
+## Cleaning up
 
+To stop everything, but keep the data:
+
+```bash
+docker compose down
 ```
 
-#### Exercise 5 (1 point)
+To also remove all data (databases, data lake, models, cached environments), add `-v` option.
 
-1. Add variable `TWELVEDATA_API_KEY` to Airflow, using `.env` file.
-2. Add a second Postgres database to Docker Compose, emulating standalone storage DB.
-   Create table `exchange_rates` there, with columns `symbol` (string) and `rate` (float).
-   [Init hook](https://gist.github.com/onjin/2dd3cc52ef79069de1faa2dfd456c945) may be useful.
-3. Create a connection to this database in Airflow UI.
+## Grading [5 points]
 
-Based on this configuration, create a DAG `07_connections_and_variables.py` based on
-`05_scheduling_with_venvs.py` that:
-
-1. Uses Airflow variable instead of a raw environment variable. Pass it as parameter
-   to the operator - `PythonVirtualenvOperator` is isolated, we cannot read global Airflow
-   config there.
-2. Uses `PostgresHook` to put the data into the database table, instead of writing to file.
+Each exercise is worth 1 point. For each one, include code and, where relevant, screenshots from Airflow UI.
