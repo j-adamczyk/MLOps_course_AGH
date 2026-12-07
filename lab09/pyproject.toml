@@ -1,0 +1,26 @@
+[project]
+name = "MLOps_course_AGH_lab_09"
+version = "1.0.0"
+description = ""
+readme = "README.md"
+
+requires-python = "==3.12.*"
+
+# the search API, installed into the Docker image
+dependencies = [
+    "boto3==1.44.6",
+    "duckdb==2.0.0",
+    "fastapi==0.165.0",
+    "huggingface-hub==2.4.0",
+    "model2vec==0.10.0",
+    "numpy==2.5.5",
+    "uvicorn==0.54.0",
+]
+
+# local only: building the index and load testing
+[dependency-groups]
+dev = [
+    "locust==2.47.0",
+    "pyarrow==26.0.1",
+    "ruff",
+]

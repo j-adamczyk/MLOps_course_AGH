@@ -1,687 +1,590 @@
-# Introduction
+# Laboratory 9 instruction
 
-This lab introduces essential cloud computing concepts for MLOps, using Amazon Web Services (AWS). We will deploy a production-grade **text embedding service** - the same pattern used in real-world semantic search and RAG pipelines. By the end, you will have a scalable REST API running in private subnets behind a load balancer, with the container image stored in a private registry.
+## Introduction
 
-**What we are deploying:** [Text Embeddings Inference (TEI)](https://github.com/huggingface/text-embeddings-inference) by Hugging Face, running the [`BAAI/bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5) model (~130 MB). TEI accepts text as input and returns dense vector representations (embeddings) you can use for semantic search, document clustering, or as input to a RAG pipeline.
+In this lab we put a small ML application into the cloud and run it the way production services run: in a
+private network, behind a load balancer, with several copies that scale with traffic. The application is a
+semantic search API over recent machine learning papers from arXiv. We build its search index on the laptop, then
+deploy the API to [Amazon Web Services (AWS)](https://aws.amazon.com/) with
+[Amazon ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/Welcome.html) on
+[AWS Fargate](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/AWS_Fargate.html), load test it and watch
+it scale.
 
-### AWS services & tools
-1. Identity and Access Management (IAM)
-2. AWS CLI
-3. Elastic Container Registry (ECR)
-4. Virtual Private Cloud (VPC)
-5. Elastic Container Service (ECS)
-6. AWS Fargate
-7. AWS CloudWatch
+![Users send search requests through the internet gateway of the VPC to a load balancer that spans the public subnets of two availability zones, and the load balancer forwards them to the Fargate tasks of the ECS service, one in the private subnet of each zone. The public subnets route to the internet gateway, the private subnets to the NAT Gateway, so the tasks reach S3, ECR, the Hugging Face Hub and CloudWatch only outbound. Security groups let port 80 reach the load balancer from anywhere and port 8000 reach the tasks only from the load balancer. The laptop builds the index and the image and uploads them to S3 and ECR.](images/architecture.svg)
 
-**If you are using your own account**, start from the beginning. Cost will be under $1 total if you complete the cleanup section the same day. We will set up billing monitoring and alerts. You will start by configuring security and permissions via IAM.
+The code of the application is given in the `app/` directory: the index builder, the API, the Dockerfile and a
+load test. Our job is the infrastructure around it. We build it by hand in the
+[AWS Console](https://console.aws.amazon.com/), so that every piece is visible once; the next lab describes
+infrastructure as code. All resources live in the `us-east-1` region and their names start with `arxiv-search`, so
+they are easy to find and to delete.
 
-OR
+Cloud resources cost money while they exist, whether anyone uses them or not. The setup from this lab costs about
+$3.20 per day in `us-east-1` ([Fargate](https://aws.amazon.com/fargate/pricing/),
+[VPC](https://aws.amazon.com/vpc/pricing/) and [load balancer](https://aws.amazon.com/elasticloadbalancing/pricing/)
+pricing):
 
-> **If you are using AWS Academy Learner Lab** - skip sections 1.1, 1.2, and 1.4 entirely. **Go directly to section 1.3.** IAM configuration and billing are managed by AWS Academy and cannot be changed by students.
+| Resource | Price | Per day |
+|---|---|---|
+| 2 Fargate tasks, 0.5 vCPU and 1 GB each | $0.04048 per vCPU-hour + $0.004445 per GB-hour | $1.18 |
+| Application Load Balancer | $0.0225 per hour + traffic | $0.54 |
+| 2 public IPv4 addresses of the load balancer | $0.005 per hour each | $0.24 |
+| NAT Gateway | $0.045 per hour + $0.045 per GB of traffic | $1.08 |
+| Elastic IP address of the NAT Gateway | $0.005 per hour | $0.12 |
 
-This lab uses the AWS Console and manual setup, to get a good feel for how AWS operates visually. You can interactively configure cloud services, experiment with architecture, and introduce infrastructure changes. In the next lab, we will use Infrastructure as Code (IaC) to implement modular and versioned configuration for the services used here.
+The image in ECR, the index in S3 and the logs in CloudWatch add a few cents. Forgotten for a week, the setup costs
+about $22, so cleanup is a part of the lab: the last section deletes everything, and the lab assessment asks for a
+proof.
 
-> **Cost warning:** NAT Gateway and ALB together accrue ~$1.50/day even when idle. Complete section 7 (Cleanup) before leaving.
+To work on the app locally, install the dependencies:
 
-## Prerequisites
-Before starting this lab, ensure you have:
-- **Docker** installed and running locally - verify with `docker --version`
-- **AWS CLI** installed - we will configure it in section 1.3
-- No prior AWS experience is required - we start from scratch
-
-## Architecture
-
-The diagram below shows what we are building. Traffic enters from the internet, hits the Application Load Balancer in a public subnet, and is forwarded to Fargate containers running in private subnets. The NAT Gateway gives private containers outbound internet access, which is needed to pull the model weights from Hugging Face Hub on first startup.
-
-```mermaid
-flowchart TD
-    Internet((Internet))
-
-    subgraph VPC["VPC - 10.0.0.0/16"]
-        subgraph Public["Public subnets (AZ-a, AZ-b)"]
-            IGW[Internet Gateway]
-            ALB["ALB\nport 80"]
-            NAT[NAT Gateway]
-        end
-
-        subgraph Private["Private subnets (AZ-a, AZ-b)"]
-            T1["Fargate Task 1\nTEI - port 80"]
-            T2["Fargate Task 2\nTEI - port 80"]
-        end
-    end
-
-    ECR[("ECR\nDocker image")]
-    HF(["Hugging Face Hub\nmodel weights ~130 MB"])
-
-    Internet -->|HTTP request| IGW
-    IGW --> ALB
-    ALB -->|forward| T1
-    ALB -->|forward| T2
-    T1 & T2 -->|pull image| ECR
-    T1 & T2 -.->|"model download\non first start"| NAT
-    NAT --> HF
+```bash
+uv sync
 ```
 
----
+This installs the API dependencies ([FastAPI](https://fastapi.tiangolo.com/), [DuckDB](https://duckdb.org/),
+[Model2Vec](https://github.com/MinishLab/model2vec)) and [Locust](https://docs.locust.io/en/stable/) for load
+testing. You also need [Docker](https://docs.docker.com/engine/install/) and the
+[AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html). Building the index reads
+part of a 284 MB file from the Hugging Face Hub and downloads a 31 MB model; any laptop is enough.
 
-## 1. Account setup & IAM configuration
+## Accounts and access
 
-When starting with a cloud, it is crucial to set up your AWS account properly for security and cost control. By default, you use the root account, which is not recommended due to its unrestricted access and auditing difficulties. Thus, we will start with securing access, creating an administrative IAM user, and implementing billing alerts. Identity and Access Management (IAM) is the core AWS service for authorization and authentication of users and services.
+We work in one of two kinds of AWS accounts: an AWS Academy Learner Lab provided with the course, or a personal
+account.
 
-### Why do we need this?
-1. **Least privilege principle** - you should always use the smallest set of permissions required for work.
-2. **Security** - minimize attack surface, particularly in the case of compromised credentials.
-3. **Auditing** - a root account is challenging to control, track, and audit. The root account has full access to all services, and its actions are hard to fully track and audit, clearly breaking the least privilege principle. In fact, AWS recommends removing all access keys for root accounts.
+### AWS Academy Learner Lab
 
-### 1.1 Enable Multi-Factor Authentication (MFA) for root account
-1. Sign in to your root account and navigate to the Identity and Access Management (IAM) service.
-2. At the top of the IAM dashboard, locate the security recommendations.
-3. Set up MFA by downloading (or using your already-installed) authenticator app on your mobile device and following the on-screen instructions on the AWS IAM page.
+A Learner Lab is a temporary AWS account with a fixed budget. In the course, open
+Modules > Launch AWS Academy Learner Lab, click Start Lab and wait until the dot next to AWS turns green;
+the AWS link opens the console. A few rules of this account matter for the lab:
 
-### 1.2 Create an administrative IAM user
-1. In the IAM Console, click **Create User** and choose `I want to create an IAM user`.
-2. Specify the user details.
-3. Create a new IAM group called **admin** and attach the policy `AdministratorAccess`.
-4. Add the new user to the **admin** group.
-5. Review the user groups and confirm that the user appears with the `AdministratorAccess` policy attached (via the admin group).
-6. Before signing in with your new user, note the "Sign-in URL for IAM users in this account" on the Dashboard. Since this URL is complicated, customize it by creating an account alias.
-7. Use another browser or an incognito window to navigate to the new URL and sign in using your new IAM user.
+- Only the `us-east-1` and `us-west-2` regions work. We use `us-east-1`.
+- You cannot create IAM users or roles. Wherever AWS asks for a role, pick the existing `LabRole`.
+- A session lasts 4 hours, and the CLI credentials change with every session.
+- Ending a session stops EC2 instances only. The load balancer, the NAT Gateway and the Fargate tasks keep running
+  and keep spending your budget until you delete them.
+- Budgets and Cost Explorer are not available, and the spend shown in the Learner Lab panel can be several hours
+  behind.
 
-**Important:** Set up MFA for your administrator account as well.
+To use the CLI, open AWS Details > AWS CLI: Show and copy the whole block into `~/.aws/credentials`. It contains
+`aws_session_token` next to the two keys, which `aws configure` does not ask for. Repeat this at the start of every
+session. The region is set once:
 
-**Note:** Do not lose or forget your root account credentials. Otherwise, you may need to contact AWS support.
-
-### 1.3 Connect to AWS using the CLI
-1. Install the AWS CLI by following the [AWS CLI installation guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) and verify the installation with `aws --version`.
-2. Configure credentials. The procedure depends on which account type you use:
-
-   **If using a personal AWS account:**
-   - In the IAM Console, select your new user and navigate to the **Security Credentials** tab.
-   - Create a new access key and store it securely - treat it like a password and never commit it to git.
-   - Run `aws configure` and enter the access key, secret key, and region.
-
-   **If using AWS Academy Learner Lab:**
-   - Navigate to **Courses** and select **AWS Academy Learner Lab** .
-   - Go to **Modules**, then **AWS Academy Learner Lab**, then **Launch AWS Academy Learner Lab**.
-   - Click **Start Lab** and wait for the status indicator to turn green.
-   - Click **AWS Details**, then **AWS CLI** to reveal temporary credentials.
-   - Copy the access key, secret key, **and session token** into `~/.aws/credentials` manually - `aws configure` does not ask for the session token.
-   - Credentials expire when the session ends; refresh them at the start of each session.
-
-3. Your `~/.aws/credentials` file should look like this:
-```ini
-[default]
-aws_access_key_id     = YOUR_ACCESS_KEY
-aws_secret_access_key = YOUR_SECRET_KEY
-aws_session_token     = YOUR_SESSION_TOKEN   # AWS Academy only - omit for personal accounts
-region                = YOUR_REGION          # e.g. eu-west-1 or us-east-1
+```bash
+aws configure set region us-east-1
 ```
 
-4. Verify the CLI works:
+### Personal AWS account
+
+A personal account has no such limits, so it needs a few safety steps first:
+
+- Turn on [MFA for the root user](https://docs.aws.amazon.com/IAM/latest/UserGuide/root-user-best-practices.html) and
+  do not use the root user for daily work. Create an administrator for yourself in
+  [IAM Identity Center](https://docs.aws.amazon.com/singlesignon/latest/userguide/what-is.html), or an IAM user with
+  the `AdministratorAccess` policy and MFA.
+- Create a [cost budget](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-create.html) with a
+  small monthly limit, for example $5, and an email alert.
+- Configure the CLI with `aws configure sso` (Identity Center) or `aws configure` (access key), with the region
+  `us-east-1`. The [configuration files](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html)
+  page shows where the settings end up.
+- Where the lab says `LabRole`, you create your own roles; Exercise 2 says which.
+
+### Check the access
+
+With either account, this command should print your account ID:
+
 ```bash
 aws sts get-caller-identity
 ```
-You should see your account ID and user ARN printed back.
 
-**Additional references:**
-- [AWS CLI configuration basics](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-quickstart.html)
-- [Root user best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/root-user-best-practices.html)
-- [Root user tasks](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user.html#root-user-tasks)
-
-### 1.4 Set up billing alerts
-1. Navigate to the **Billing and Cost Management** dashboard from the AWS Management Console.
-2. Activate access to billing data by navigating to **Billing Dashboard > Preferences**, check the box for "Receive Billing Alerts" and save the changes.
-3. Set up a billing budget. Choose the "Cost budget" template, set a monthly limit (e.g. $5), and configure it to monitor actual costs.
-4. Add an email notification by entering your email address to receive alerts when costs approach or exceed the budget.
-
-**Additional references:**
-- [Creating a cost budget](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-create.html)
-- [What is cost management](https://docs.aws.amazon.com/cost-management/latest/userguide/what-is-costmanagement.html)
-
----
-
-## 2. Elastic Container Registry (ECR)
-
-ECR is a fully managed private Docker registry - think of it as Docker Hub, but hosted inside your AWS account and tightly integrated with IAM. Every time ECS launches a new Fargate task, it pulls your container image from ECR.
-
-### Why do we need this?
-1. **Privacy** - images are not publicly accessible. Only identities with the right IAM permissions can pull them.
-2. **Reliability** - images stay inside your AWS region. No dependency on external registries going down or changing without notice.
-3. **Security** - integrated with IAM for access control, supports KMS encryption, and includes built-in vulnerability scanning.
-
-### What image are we using?
-
-We will use the official **Text Embeddings Inference (TEI)** image published by Hugging Face on **GHCR** (GitHub Container Registry - GitHub's own Docker registry, an alternative to Docker Hub):
-
-```
-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.3
-```
-
-TEI is a production-grade HTTP server written in Rust that loads embedding models and serves them over a REST API. It is used internally by Hugging Face Inference Endpoints and is designed to run reliably at scale. We configure it to run `BAAI/bge-small-en-v1.5` - a compact English embedding model (33M parameters, ~130 MB) that ranks at the top of the [MTEB benchmark](https://huggingface.co/spaces/mteb/leaderboard) for its size class, published by the Beijing Academy of Artificial Intelligence.
-
-Instead of building a Docker image ourselves, we will **mirror** the TEI image from GHCR into our private ECR repository. This is standard MLOps practice - you control which exact version runs in production, and you are not dependent on external registries staying up.
-
-### 2.1 Create an ECR repository
-
-> **Note:** Make sure all resources are created in the same region. If you are using **AWS Academy Learner Lab**, you must use **us-east-1** - it is the only supported region. If you are using a personal account, pick any region and stay consistent throughout the lab.
-
-1. Navigate to **ECR > Repositories** in the AWS Console.
-2. Click **Create repository**.
-3. Name it `text-embeddings-inference`.
-> **Note:** creating one repository per application is good practice - it keeps versions isolated and makes access control straightforward.
-4. Enable **AES-256 encryption** (the default - no extra cost).
-5. Leave other settings as default and create the repository.
-
-### 2.2 Verify Docker is running
-
-Before authenticating to ECR, make sure the Docker daemon is up:
-```bash
-docker info
-```
-
-If you see `Cannot connect to the Docker daemon` on Linux, start it:
-```bash
-sudo systemctl start docker
-```
-
-> **Note:** if you see `permission denied while trying to connect to the Docker daemon socket`, your user does not have permission to talk to the Docker daemon. By default, Docker only allows `root`. The fix is to add your user to the `docker` group - a system group that grants access to the Docker socket. Run this once, then all Docker commands work without `sudo`:
-> ```bash
-> sudo usermod -aG docker $USER
-> newgrp docker
-> ```
-> `newgrp docker` applies the change immediately without logging out.
-
-Verify:
-```bash
-docker run --rm hello-world
-```
-You should see a short success message.
-
-### 2.3 Authenticate Docker to ECR
-
-Before you can push or pull, your local Docker daemon needs to authenticate. Run the command below, replacing the placeholders with your actual region and account ID. You can also find this exact command in the ECR Console by clicking **View push commands** on your repository:
-
-![ViewPushCommand](./images/view_push_command.png)
+The account ID goes into the names of the S3 bucket and the image, so let's keep it in shell variables for the rest
+of the lab (set them again in every new terminal):
 
 ```bash
-aws ecr get-login-password --region <region> | \
-  docker login --username AWS --password-stdin \
-  <aws_account_id>.dkr.ecr.<region>.amazonaws.com
+export AWS_REGION=us-east-1
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 ```
 
-
-### 2.3 Pull the TEI image and push it to ECR
-
-1. Pull the image from GHCR:
-```bash
-docker pull ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.3
-```
-
-2. Verify the image is available locally and copy the exact image ID or name for the next step:
-```bash
-docker images
-```
-
-3. Tag it with your ECR repository URI:
-```bash
-docker tag \
-  ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.3 \
-  <aws_account_id>.dkr.ecr.<region>.amazonaws.com/text-embeddings-inference:latest
-```
-
-4. Push it to ECR:
-```bash
-docker push \
-  <aws_account_id>.dkr.ecr.<region>.amazonaws.com/text-embeddings-inference:latest
-```
-
-5. In the ECR Console, open the repository and confirm the image appears with the `latest` tag and a recent push timestamp.
-
-### 2.4 Test the image locally (optional but recommended)
-
-Before deploying to Fargate, verify the container works on your machine:
-```bash
-docker run --rm -p 80:80 \
-  -v $HOME/.cache/huggingface:/data \
-  <aws_account_id>.dkr.ecr.<region>.amazonaws.com/text-embeddings-inference:cpu-1.9.3 \
-  --model-id BAAI/bge-small-en-v1.5
-```
-
-> **Note:** the `-v` flag mounts a local cache directory so the model is not re-downloaded on every run.
-
-Wait for the log line `Ready to serve requests`, then test it:
-```bash
-curl http://localhost/embed \
-  -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"inputs": "Machine learning infrastructure on AWS"}'
-```
-
-You should receive a JSON array of 384 floating-point numbers - the embedding vector for your input text.
-
-**Additional references:**
-- [Text Embeddings Inference - GitHub](https://github.com/huggingface/text-embeddings-inference)
-- [BAAI/bge-small-en-v1.5 model card](https://huggingface.co/BAAI/bge-small-en-v1.5)
-- [MTEB Leaderboard](https://huggingface.co/spaces/mteb/leaderboard)
-- [Amazon ECR documentation](https://docs.aws.amazon.com/AmazonECR/latest/userguide/what-is-ecr.html)
-
----
-
-## 3. Virtual Private Cloud (VPC)
-
-A VPC is a logically isolated section of the AWS network that you fully control. Think of it as your own private data center network inside AWS - you define the IP address ranges, subnets, routing rules, and firewall policies. Without a custom VPC, all resources would share a flat default network with no isolation between services.
-
-### Why do we need this?
-1. **Isolation** - resources are isolated by default, ensuring only authorized traffic reaches them.
-2. **Control** - customize IP ranges, subnets, route tables, and gateways.
-3. **Scalability** - plan for future growth with proper IP planning and range management.
-4. **Security** - place compute in private subnets, exposing only the load balancer publicly.
-
-### Why private subnets for Fargate tasks?
-
-Fargate tasks in **private subnets** are not directly reachable from the internet - there is no route from the outside into them. Traffic can only arrive via the ALB, which sits in a public subnet. The NAT Gateway lets containers reach outbound destinations (e.g. Hugging Face Hub to download model weights on startup) without being exposed inbound. This is the standard production pattern: **public subnet for ingress (ALB), private subnet for compute (Fargate)**.
-
-### 3.1 Create a VPC
-1. Go to the **VPC Console** in the AWS Management Console. A default VPC already exists, but we will create our own.
-2. Click **Create VPC** and select **VPC only** - we will create subnets and other components manually in the next steps.
-3. Configure the following:
-   - **Name:** `embeddings-vpc`
-   - **IPv4 CIDR block:** select **IPv4 CIDR manual input** and enter `10.0.0.0/16` - this gives you 65,536 IP addresses to distribute across subnets. Use [cidr.xyz](https://cidr.xyz) to explore how CIDR notation works.
-   - Leave everything else as default.
-
-**Additional references:**
-- [What is Amazon VPC?](https://docs.aws.amazon.com/vpc/latest/userguide/what-is-amazon-vpc.html)
-- [CIDR notation explained](https://aws.amazon.com/what-is/cidr/)
-
-### 3.2 Create public and private subnets
-
-Subnets divide your VPC into smaller segments with specific roles - public-facing or private backend. We will create **two public subnets and two private subnets** across multiple Availability Zones (AZs).
-
-**Why two of each?** The Application Load Balancer requires at least two subnets in different AZs to operate. Spreading Fargate tasks across two AZs means one AZ failure does not bring down the service.
-
-#### 3.2.1 Create public subnets
-1. In the **VPC Console**, navigate to **Subnets** and click **Create subnet**.
-2. Select **VPC:** `embeddings-vpc`.
-3. Click **Add new subnet** to add both public subnets in one go and configure each:
-   - **Subnet name:** `public-subnet-1` / `public-subnet-2`
-   - **Availability Zone:** choose different AZs (e.g. `eu-west-1a` and `eu-west-1b`) for redundancy
-   - **IPv4 CIDR Block:** `10.0.1.0/24` for `public-subnet-1` and `10.0.2.0/24` for `public-subnet-2`
-
-#### 3.2.2 Create private subnets
-1. Repeat the process - click **Create subnet**, select **VPC:** `embeddings-vpc`, and configure:
-   - **Subnet name:** `private-subnet-1` / `private-subnet-2`
-   - **Availability Zone:** same two AZs as the public subnets
-   - **IPv4 CIDR Block:** `10.0.3.0/24` for `private-subnet-1` and `10.0.4.0/24` for `private-subnet-2`
-
-**Additional references:**
-- [Subnets for your VPC](https://docs.aws.amazon.com/vpc/latest/userguide/configure-subnets.html)
-- [AWS Availability Zones](https://aws.amazon.com/about-aws/global-infrastructure/regions_az/)
-
-### 3.3 Set up an Internet Gateway
-
-An Internet Gateway (IGW) connects public subnets to the internet bidirectionally - resources in public subnets can receive inbound traffic and send outbound traffic.
-
-1. Navigate to **VPC > Internet Gateways** and click **Create internet gateway**.
-2. Name it `embeddings-igw`.
-3. After creation, click **Actions > Attach to VPC** and attach it to `embeddings-vpc`.
-
-**Additional references:**
-- [Internet gateways](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Internet_Gateway.html)
-
-### 3.4 Configure route tables
-
-A route table is a set of rules that determines where network traffic from a subnet is directed. Each subnet must be associated with exactly one route table.
-
-> **Common pitfall:** creating routes without associating them to subnets. If Fargate tasks stay in `PENDING` for more than 5 minutes, this is the first thing to check - private subnets must be associated with the private route table that has the NAT Gateway route.
-
-#### 3.4.1 Create and configure a public route table
-1. In the **VPC Console**, go to **Route Tables** and click **Create route table**.
-2. Set **Name:** `public-route-table` and **VPC:** `embeddings-vpc`.
-3. After creation, go to the **Subnet associations** tab and associate it with `public-subnet-1` and `public-subnet-2`.
-
-   ![RouteTableAssociation](./images/route_table_association.png)
-
-3. Add a route to allow internet access:
-   - **Destination:** `0.0.0.0/0`
-   - **Target:** `embeddings-igw`
-
-#### 3.4.2 Create and configure a private route table
-1. Click **Create route table**, set **Name:** `private-route-table` and **VPC:** `embeddings-vpc`.
-2. Go to the **Subnet associations** tab and associate it with `private-subnet-1` and `private-subnet-2`.
-3. Leave routes empty for now - we will add the NAT Gateway route in the next section.
-
-**Additional references:**
-- [Configure route tables](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Route_Tables.html)
-
-### 3.5 Set up a NAT Gateway
-
-A NAT Gateway allows instances in private subnets to access the internet without exposing them to inbound traffic. In our case, this is essential - when a Fargate task starts, TEI downloads the `BAAI/bge-small-en-v1.5` model weights (~130 MB) from Hugging Face Hub. Without the NAT Gateway, the task cannot reach the internet and will fail to start.
-
-> **Cost warning:** NAT Gateway costs approximately **$1/day** plus data processing fees. Delete it in section 7 (Cleanup) when you finish the lab.
-
-1. In the **VPC Console**, navigate to **NAT Gateways** and click **Create NAT gateway**.
-2. Configure the following:
-   - **Name:** `embeddings-nat`
-   - **Availability mode:** `Zonal` - this allows selecting a specific subnet
-   - **Subnet:** `public-subnet-1` - the NAT Gateway must live in a public subnet
-   - **Connectivity type:** `Public`
-3. Click **Allocate Elastic IP** to assign a stable public IP address to the NAT Gateway.
-
-   ![AllocateEIP](./images/allocate_elastic_ip.png)
-
-4. Leave other settings as default and click **Create NAT gateway**.
-5. After creation, go back to `private-route-table`, open the **Routes** tab and click **Edit routes**. Add:
-   - **Destination:** `0.0.0.0/0`
-   - **Target:** NAT Gateway - select `embeddings-nat`
-
-**Additional references:**
-- [NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html)
-
-### 3.6 Create Security Groups
-
-Security groups are stateful firewalls that operate at the resource level. **Stateful** means that when an inbound rule allows a connection, the return traffic is automatically allowed - you do not need a separate outbound rule for responses.
-
-We need two Security Groups. Navigate to **VPC Console > Security Groups > Create security group** and for each one select **VPC:** `embeddings-vpc`.
-
-**`embeddings-alb-sg`** (for the load balancer)
-- **Inbound:** Allow TCP traffic on port `80` from anywhere (`0.0.0.0/0`)
-- **Outbound:** Default - allow all outbound traffic
-
-**`embeddings-tasks-sg`** (for Fargate tasks)
-- **Inbound:** Allow TCP traffic on port `80` from `embeddings-alb-sg` only - not from the internet
-- **Outbound:** Default - allow all outbound traffic
-
-Restricting inbound to the ALB security group means your containers are only reachable through the load balancer, never directly.
-
-**Additional references:**
-- [Security groups for your VPC](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html)
-
-### 3.7 Set up an Application Load Balancer (ALB)
-
-The ALB is the public entry point to your service. It listens on port 80, accepts requests from the internet, and distributes them across healthy Fargate tasks. It also runs health checks - periodically polling each task on the `/health` endpoint, and stopping traffic to any task that fails to respond.
-
-#### 3.7.1 Create a Target Group
-
-The Target Group is the list of backends the ALB routes to. ECS will automatically register and deregister Fargate tasks as they start and stop.
-
-1. In the **EC2 Console**, navigate to **Load Balancing > Target Groups** in the left sidebar and click **Create target group**.
-
-> **Note:** You may see a "VPC Lattice Target Groups" page instead - that is a different service. Make sure you are under **EC2 > Load Balancing > Target Groups**, not VPC Lattice.
-2. Configure the following:
-   - **Target type:** `IP addresses` - required for Fargate, which assigns tasks IP addresses rather than instance IDs
-   - **Name:** `embeddings-target-group`
-   - **Protocol / Port:** `HTTP` / `80`
-   - **VPC:** `embeddings-vpc`
-   - **Health check path:** `/health` - TEI exposes this endpoint natively and returns HTTP 200 when the model is loaded and ready to serve
-   - **Target registration:** leave empty - ECS registers tasks automatically
-
-#### 3.7.2 Create the ALB
-1. In the **EC2 Console**, navigate to **Load Balancers** and click **Create load balancer > Application Load Balancer**.
-2. Configure the following:
-   - **Name:** `embeddings-alb`
-   - **Scheme:** `Internet-facing` - we need to call the service from outside the VPC
-   - **IP address type:** `IPv4`
-3. Under **Network mapping**:
-   - **VPC:** `embeddings-vpc`
-   - **Availability Zones and subnets:** select both AZs and pick the corresponding **public** subnet in each (`embeddings-public-subnet-1` and `embeddings-public-subnet-2`)
-   - **IP pools:** leave as default (no Elastic IP assignment needed)
-4. Under **Security groups:** select `embeddings-alb-sg` (remove the default security group if pre-selected)
-5. Add a listener:
-   - **Protocol / Port:** `HTTP` / `80`
-   - **Default action:** select `Forward to target groups`, then choose `embeddings-target-group`
-
-**Additional references:**
-- [Application Load Balancers](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/introduction.html)
-- [Target groups for ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html)
-
----
-
-## 4. ECS & Fargate deployment
-
-**AWS Fargate** is a serverless compute engine that runs containers without requiring you to manage underlying EC2 instances. It automatically scales up and down based on demand - well suited for MLOps, where we scale horizontally since model inference saturates a single CPU core.
-
-**AWS ECS** (Elastic Container Service) is a fully managed container orchestration service. You define *what* to run and *how many*, and ECS handles scheduling, placement, and lifecycle management.
-
-**Together:** ECS decides what to run and when, while Fargate supplies the compute resources. You pay only for the vCPU and memory your tasks use, billed per second.
-
-### Key ECS concepts
-
-- **Task Definition** - a blueprint describing how to run a container: image, CPU, memory, environment variables, IAM role, port mappings, and log configuration.
-- **Task** - a running instance of a Task Definition. One task = one running container (or group of containers).
-- **Service** - a controller that keeps a desired number of Tasks running at all times. If a task crashes, the Service replaces it. It also integrates with the load balancer, registering tasks as targets when they start.
-
-### Why use AWS Fargate?
-1. **Serverless** - no need to provision or manage EC2 instances or clusters.
-2. **Simplified management** - AWS handles patching, scaling, and infrastructure maintenance.
-3. **Cost efficiency** - you pay per second of actual task runtime, not for idle server capacity.
-
-### 4.1 Create an ECS Cluster
-
-A cluster is a logical grouping of tasks and services. With Fargate, it is mainly an organizational boundary - there are no servers to configure.
-
-1. Navigate to the **ECS Console** and click **Create cluster**.
-2. **Cluster Name:** `embeddings-cluster`.
-3. Leave other settings as default and create the cluster.
-
-### 4.2 Create a Task Definition
-
-1. In the **ECS Console**, navigate to **Task Definitions** and click **Create new task definition**.
-2. Select **Fargate** as the launch type.
-3. Configure the following:
-   - **Task Definition Name:** `embeddings-task`
-   - **Operating System:** `Linux/X86_64`
-   - **CPU:** `1 vCPU`
-   - **Memory:** `3 GB` - TEI with model weights needs ~1.5 GB; this leaves headroom for the OS and request handling
-   - **Task Role** and **Task Execution Role:**
-     - **AWS Academy Learner Lab:** use `labrole` for both
-     - **Personal AWS account:** create `ecsTaskExecutionRole` with the managed policy `AmazonECSTaskExecutionRolePolicy` attached - this grants ECS permission to pull images from ECR and write logs to CloudWatch
-4. Under **Container definitions**, click **Add container** and configure:
-   - **Container name:** `tei`
-   - **Image URI:** your ECR image - `<account_id>.dkr.ecr.<region>.amazonaws.com/text-embeddings-inference:latest`
-   - **Port mappings:** container port `80`, protocol `TCP`
-   - **Command:** expand the **Docker configuration** section and find the **Command** field. Enter `--model-id,BAAI/bge-small-en-v1.5` (comma-separated, no spaces - ECS splits on commas and passes each part as a separate argument)
-   - **Environment variables:**
-     > **Note:** TEI downloads the model from Hugging Face Hub (~130 MB) on first start. This is why the NAT Gateway is required - without it, the task cannot reach the internet and will fail to start.
-   - **Log configuration:** use `awslogs` (the default). ECS will stream all container output to CloudWatch Logs automatically.
-5. Leave other settings as default and create the task definition.
-
-### 4.3 Create a Service
-
-An ECS Service ensures your application runs continuously and scales automatically. If a task crashes, the Service replaces it. It also registers and deregisters tasks as load balancer targets as they start and stop.
-
-1. In the **ECS Console**, open `embeddings-cluster` and click **Create** under the **Services** tab.
-2. Under **Service details**:
-   - **Family:** `embeddings-task`
-   - **Revision:** latest
-   - **Service name:** `embeddings-service`
-3. Under **Environment**:
-   - Change **Compute options** from `Capacity provider strategy` to **`Launch type`**
-   - **Launch type:** `Fargate`
-4. Under **Deployment configuration**:
-   - **Desired tasks:** `2` - one per Availability Zone for high availability
-5. Under **Networking**:
-   - **VPC:** `embeddings-vpc`
-   - **Subnets:** select both **private** subnets (`embeddings-private-subnet-1`, `embeddings-private-subnet-2`). Remove any public subnets if pre-selected.
-   - **Security groups:** remove the default security group and add `embeddings-tasks-sg`
-6. Under **Load balancing**:
-   - **Load balancer type:** `Application Load Balancer`
-   - Switch from **Create new** to **Use an existing load balancer**
-   - **Load balancer:** `embeddings-alb`
-   - **Listener:** select the existing HTTP:80 listener
-   - **Target group:** `embeddings-target-group`
-7. Leave other settings as default and create the service.
-
-### 4.4 Monitor startup
-
-After creating the service, startup takes a few minutes. Do not proceed until both tasks are fully running.
-
-1. In the **ECS Console**, open `embeddings-cluster` and go to the **Services** tab. Click `embeddings-service` and watch the **Running tasks** counter - wait until it shows **2/2**.
-2. For more detail, open the **Tasks** tab. Each task goes through: `PROVISIONING > PENDING > RUNNING`. This is normal - do not refresh or recreate the service.
-3. Each task downloads the model on first start (~130 MB via the NAT Gateway). The task reaches `RUNNING` state before the model finishes loading, so wait an additional 2-3 minutes after both tasks show `RUNNING` before testing the endpoint.
-4. You can also confirm readiness in **EC2 > Target Groups > embeddings-target-group > Targets** - both targets should show status **Healthy**.
-5. If tasks remain in `PENDING` or move to `STOPPED` after 10 minutes, check the **Events** tab. Common causes:
-   - `CannotPullContainerError` - private subnet missing the NAT Gateway route, or ECR permissions missing from the execution role
-   - `Task failed ELB health checks` - wrong health check path, container still loading the model, or wrong port in the security group
-   - `ResourceInitializationError` - task execution role missing `AmazonECSTaskExecutionRolePolicy`
-   - Tasks keep restarting - not enough memory, try increasing to 4 GB
-
-### 4.5 Access the service
-
-1. Navigate to **EC2 > Load Balancers**, find `embeddings-alb`, and copy the **DNS name**.
-2. Verify the service is up:
-```bash
-curl http://<alb-dns-name>/embed \
-  -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"inputs": "Hello world"}'
-```
-Expected response: a JSON array of 384 floats - the embedding vector for the input text.
-
-**Additional references:**
-- [Amazon ECS documentation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/Welcome.html)
-- [AWS Fargate](https://aws.amazon.com/fargate/)
-- [ECS task definitions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definitions.html)
-
----
-
-## 5. Testing the embedding service
-
-The service is now live. From the outside, it is just a REST API - let us verify it works end-to-end and explore what it actually produces.
-
-### 5.1 Generate an embedding
-```bash
-curl http://<alb-dns-name>/embed \
-  -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"inputs": "deploying machine learning models on AWS"}'
-```
-Expected: a JSON array of 384 floats - the embedding vector for the input text. Each number represents a dimension in the model's learned semantic space.
-
-### 5.2 Batch embedding
-
-TEI supports batching multiple texts in a single request, which is more efficient than calling the API in a loop:
-```bash
-curl http://<alb-dns-name>/embed \
-  -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"inputs": ["first sentence", "second sentence", "third sentence"]}'
-```
-Expected: a 2D array - one embedding vector of length 384 per input text.
-
-### 5.3 Write a Python test script
-
-Write a script that tests the service and demonstrates what embeddings are useful for:
-1. Send at least two texts to `/embed` and assert each response contains a vector of length 384.
-3. Compute cosine similarity between semantically similar and semantically different sentence pairs, and confirm that similar sentences score higher.
+## The search app
+
+**Semantic search** finds texts by meaning, not by shared words. An embedding model turns every text into a vector,
+so that texts with similar meaning get vectors pointing in similar directions. To answer a query, we embed it with
+the same model and return the papers whose vectors have the highest cosine similarity to the query vector. A query
+for "making LLM inference faster" finds papers about speculative decoding, even if they never use the word "faster".
+
+### Data, model and database
+
+The papers come from the [arXiv metadata snapshot](https://huggingface.co/datasets/librarian-bots/arxiv-metadata-snapshot)
+on the Hugging Face Hub, a weekly copy of the metadata of all arXiv papers (CC0 license). We keep papers from the
+`cs.LG`, `cs.CL` and `cs.AI` categories first submitted in 2025 or later, about 77,000 of them.
+
+The model is [blink-8M](https://huggingface.co/minishlab/blink-8M), made with
+[Model2Vec](https://github.com/MinishLab/model2vec): the same kind of model as potion-base-8M in lab 8. A
+**static embedding model** stores one fixed vector per token (30,000 tokens, 256 numbers each, 31 MB in total) and
+embeds a text as the average of the vectors of its tokens. No neural network runs at query time, so embedding a
+query takes a fraction of a millisecond on a CPU, and the model downloads in seconds. The price is that word order
+and context are ignored, so it is less accurate than transformer embedding models.
+
+The papers and their vectors live in an in-memory [DuckDB](https://duckdb.org/) table. Every search is one SQL query
+with [`array_cosine_similarity`](https://duckdb.org/docs/stable/sql/functions/array), and the filters on category
+and month go into the same `WHERE` clause. This is the core of `app/main.py`:
 
 ```python
-import requests
-import numpy as np
-
-ALB_URL = "http://<alb-dns-name>"
-
-def cosine_similarity(a, b):
-    a, b = np.array(a), np.array(b)
-    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
-
-response = requests.post(f"{ALB_URL}/embed", json={
-    "inputs": [
-        "machine learning model deployment",
-        "deploying AI models to production",
-        "how to bake a chocolate cake"
-    ]
-})
-
-vectors = response.json()
-print("Similar pair similarity:    ", cosine_similarity(vectors[0], vectors[1]))
-print("Dissimilar pair similarity: ", cosine_similarity(vectors[0], vectors[2]))
+rows = cursor.execute(
+    f"""
+    SELECT id, title, categories, published,
+           array_cosine_similarity(embedding, ?::FLOAT[{dim}]) AS score
+    FROM papers
+    {where}
+    ORDER BY score DESC
+    LIMIT ?
+    """,
+    [*params, k],
+).fetchall()
 ```
 
-Similar sentences should score above `0.8`. The dissimilar pair should score below `0.5`. This is the foundation of semantic search - instead of matching keywords, you measure vector distance.
+This is exact search: the query is compared with every paper. For 77,000 papers it takes about 150 ms on half a
+CPU, which is fine for this lab; "Where to go next" lists approximate indexes for millions of vectors.
 
-### 5.4 Explore the API documentation
+The work is split between the laptop and the cloud:
 
-TEI exposes an OpenAPI spec at:
+| Step | Where | What happens |
+|---|---|---|
+| Build the index | once, on the laptop (`prepare_index.py`) | DuckDB reads the needed columns of the newest snapshot file, model2vec embeds "title. abstract" of every paper, DuckDB writes `index.parquet` with the model id and revision in the file metadata |
+| Start a task | ECS Fargate | the app downloads the model (pinned revision) from the Hugging Face Hub and the index from S3, loads the index into DuckDB and checks that the model matches the index |
+| Answer a query | `GET /search?q=...` | the model embeds the query, DuckDB ranks the papers, the API returns titles and arXiv links |
+
+### Build the index
+
+```bash
+uv run python app/prepare_index.py
 ```
-http://<alb-dns-name>/docs
-```
-This shows all available endpoints, including `/embed`, `/tokenize`, and `/metrics`.
 
-**Additional references:**
-- [TEI API reference](https://huggingface.github.io/text-embeddings-inference/)
-- [BAAI/bge-small-en-v1.5 model card](https://huggingface.co/BAAI/bge-small-en-v1.5)
-- [Sentence embeddings and semantic search](https://www.sbert.net/examples/applications/semantic-search/README.html)
+It takes about two minutes, most of it spent reading the remote Parquet file, and writes `app/data/index.parquet`
+(about 75 MB). The end of the output looks like this; your numbers will be a bit higher, since the snapshot grows
+every week:
+
+```text
+76661 papers published 2025-01 .. 2026-10, 75.2 MB in app/data/index.parquet
+  cs.AI: 41669
+  cs.LG: 40381
+  cs.CL: 19758
+```
+
+The model id and revision travel with the index in the Parquet metadata. A vector from one model means nothing to
+another model, so the API refuses to start with a model that does not match the index.
+
+### Run the API locally
+
+```bash
+uv run uvicorn main:app --app-dir app --port 8000
+```
+
+In a second terminal, try a few searches:
+
+```bash
+curl "http://localhost:8000/search?q=speculative+decoding&k=3"
+curl "http://localhost:8000/search?q=evaluating+retrieval+augmented+generation&category=cs.CL&since=2026-01"
+curl "http://localhost:8000/version"
+```
+
+FastAPI also serves interactive documentation of the API at [http://localhost:8000/docs](http://localhost:8000/docs).
+A few things to note in `app/main.py`:
+
+- All configuration comes from environment variables (`MODEL_ID`, `MODEL_REVISION`, `INDEX_URI`, `APP_VERSION`), so
+  the same image runs on the laptop and in the cloud.
+- The model revision is pinned to a commit of the model repository: a new upload to the Hub cannot change the
+  running service.
+- `/health` answers only after the model and the index are loaded, because FastAPI starts serving after the
+  `lifespan` startup code finishes. The load balancer relies on it.
+- The app writes one JSON line per request. It logs the length of the query, not the query, since search terms can
+  be personal data.
+
+### Run it in a container
+
+The API works, and the simplest deployment would be to leave it running on the laptop. It fails as soon as real
+users come:
+
+- One machine: when it sleeps, restarts or loses the network, the service is down.
+- One process with a fixed amount of CPU: more users means slower answers, not more capacity.
+- To be reachable from the internet, the laptop itself has to be exposed.
+
+The cloud setup fixes each of these: several copies of the app in two data centers, more copies when the traffic
+grows, and only the load balancer reachable from the internet. What we deploy is a container image, so let's build
+one and run it with the limits of our Fargate tasks, half a CPU and 1 GB of memory:
+
+```bash
+docker build --platform linux/amd64 -f app/Dockerfile -t arxiv-search:local .
+docker run --rm --platform linux/amd64 --cpus 0.5 --memory 1g -p 8000:8000 \
+  -v "$PWD/app/data:/data:ro" -e INDEX_URI=/data/index.parquet arxiv-search:local
+```
+
+The image contains neither the model nor the index. At startup the container downloads the model from the Hugging
+Face Hub and reads the index from `INDEX_URI`: a local path here, an S3 URI in the cloud. When it is ready, it logs
+how long each step took:
+
+```text
+{"event": "startup", "version": "dev", "model_seconds": 4.02, "index_seconds": 8.26, "papers": 76661}
+```
+
+On a laptop the container is ready after 15-30 seconds. A few things to note in `app/Dockerfile`:
+
+- It has two stages: the first one installs the dependencies from `uv.lock` with uv, the second one copies only the
+  virtual environment and `main.py`. The image has about 470 MB.
+- `--platform linux/amd64` builds for x86 processors, which our Fargate tasks use. On a Mac with Apple Silicon,
+  Docker builds and runs such an image through emulation: slower, but it works.
+- The app runs as a regular user, not as root.
+- `HF_HUB_DISABLE_XET=1` switches the model download to plain HTTP. In our tests, four containers starting at the
+  same time needed 7-12 minutes to download the model with the default Xet backend, and under 40 seconds without it.
+- `--timeout-keep-alive 65` is explained in the load balancer section.
+
+## Container image in ECR
+
+[Amazon ECR](https://docs.aws.amazon.com/AmazonECR/latest/userguide/what-is-ecr.html) is a private container
+registry in your AWS account. ECS pulls the image from it every time it starts a task, so the image has to be there
+before anything can run. A **repository** holds the versions of one image, told apart by tags such as `v1` and
+`v2`.
+
+Docker needs a login before it can push to the registry. ECR gives a temporary password through the CLI, and the
+console shows this command under View push commands on the page of the repository:
+
+![The View push commands button on the page of an ECR repository.](images/view_push_command.png)
+
+```bash
+aws ecr get-login-password --region $AWS_REGION | \
+  docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+```
+
+#### Exercise 1 (3 points)
+
+Push the app image to ECR as version `v1`.
+
+1. Create a private ECR repository named `arxiv-search` (ECR > Private registry > Repositories > Create
+   repository), with the default settings.
+2. Log Docker in to the registry with the command above.
+3. Build the image as version `v1`, tagged with the address of the repository:
+   ```bash
+   docker build --platform linux/amd64 -f app/Dockerfile --build-arg APP_VERSION=v1 \
+     -t $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/arxiv-search:v1 .
+   ```
+4. Push it to ECR:
+   ```bash
+   docker push $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/arxiv-search:v1
+   ```
+5. Open the repository in the console and find the image, its tag and its size.
+6. In the report: a screenshot of the repository with the `v1` image, and an answer: why is it better to push every
+   release under a new tag (`v1`, `v2`) than to overwrite one tag such as `latest`? Think about which code the
+   next deployment would run, for example one that only changes an environment variable, and how you would go back
+   to the previous version.
 
 ---
 
-## 6. Monitoring with CloudWatch
+## Index in S3 and the task definition
 
-AWS CloudWatch is the native observability platform for AWS. ECS Fargate automatically sends container logs and infrastructure metrics to CloudWatch without any additional configuration when you use the default `awslogs` log driver.
+[Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html) stores files (objects) in buckets.
+Bucket names are global across all AWS accounts, so we add the account ID to ours. The index goes to S3, not into
+the image, because data and code change at different times: a new index is an upload and a new deployment, without
+a new image build.
 
-### 6.1 View container logs
+```bash
+aws s3 mb s3://arxiv-search-index-$AWS_ACCOUNT_ID
+aws s3 cp app/data/index.parquet s3://arxiv-search-index-$AWS_ACCOUNT_ID/index/index.parquet
+```
 
-Every line the TEI process writes to stdout is captured and streamed to CloudWatch Logs in real time.
+A **task definition** is the recipe for running the container on ECS: the image, CPU and memory, environment
+variables, roles, ports and logs. Every change creates a new revision of it. A task definition has two roles with
+two different jobs:
 
-1. Navigate to **CloudWatch > Log groups**.
-2. Find the log group for your task definition - typically `/ecs/embeddings-task`.
-3. Open a log stream. You will see TEI startup messages, the model download progress, and one log entry per HTTP request received.
+- The [task execution role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_execution_IAM_role.html)
+  is used by ECS itself before the app starts: it pulls the image from ECR and sends the logs to CloudWatch.
+- The [task role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html) is used by the
+  code inside the container. boto3 in our app gets temporary credentials of this role automatically and downloads
+  the index with them, so no access keys go into environment variables.
 
-### 6.2 View ECS metrics
+#### Exercise 2 (3 points)
 
-1. Navigate to **CloudWatch > Metrics > ECS**.
-2. Browse per-service metrics: `CPUUtilization` and `MemoryUtilization`.
-3. During model download on startup, you will see a brief spike in both. After that, utilization levels off until requests arrive.
+Upload the index and describe the task.
 
-### 6.3 Set up a CloudWatch alarm (optional)
-
-A CloudWatch alarm watches a metric and sends a notification when it crosses a threshold. This is the starting point for production alerting in MLOps.
-
-1. In **CloudWatch > Alarms**, click **Create alarm**.
-2. Select the `MemoryUtilization` metric for `embeddings-service`.
-3. Set the threshold to 80% and add an email notification via SNS.
-
-**Additional references:**
-- [CloudWatch Logs](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/WhatIsCloudWatchLogs.html)
-- [ECS CloudWatch metrics](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/cloudwatch-metrics.html)
-- [CloudWatch alarms](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/AlarmThatSendsEmail.html)
-
----
-
-## 7. Lab submission
-
-As homework, you are expected to complete this entire lab. Submit the following:
-
-**Screenshots or a short screen recording showing:**
-1. IAM admin user with `AdministratorAccess` policy *(personal accounts only)*
-2. ECR repository with the pushed `latest` image and a recent push timestamp
-3. VPC Console showing `embeddings-vpc` with 4 subnets, IGW, and NAT Gateway
-4. Route tables with correct associations and routes
-5. Target Group showing 2 healthy targets
-6. ECS cluster with 2 tasks in `RUNNING` state
-7. Terminal output of your Python test script with similarity scores printed
-
-> **Complete the cleanup section below before the end of the day.** Do not skip it - running resources cost money even when idle.
+1. Create the bucket and upload the index with the two commands above.
+2. Create a task definition (ECS > Task definitions > Create new task definition): family `arxiv-search`, launch
+   type AWS Fargate, operating system and architecture Linux/X86_64, 0.5 vCPU and 1 GB of memory, `LabRole` as both
+   the task role and the task execution role.
+   Tip: on a personal account, let the console create the task execution role, and create a task role for the
+   "Elastic Container Service Task" use case with one inline policy that allows only `s3:GetObject` on the index
+   object.
+3. Add one container: name `app`, the image URI of `v1` from Exercise 1, container port 8000 (TCP), and the
+   environment variable `INDEX_URI` set to `s3://arxiv-search-index-<account-id>/index/index.parquet`. Keep log
+   collection on; the console sends the logs to the log group `/ecs/arxiv-search`.
+4. In the report: the task definition from its JSON tab, and an answer: which role does ECS use to pull the
+   image, and which one does our code use to download the index? What would happen to a task whose task role
+   cannot read the bucket?
 
 ---
 
-## 8. Cleanup
+## Network
 
-> **Complete this section the same day you finish the lab.** NAT Gateway, ALB, and Elastic IP accrue charges even when no requests are coming in.
+Our tasks should not be reachable from the internet, but they need to reach it: at startup each task pulls the image
+from ECR, downloads the model from the Hugging Face Hub and the index from S3, and all the time it sends logs to
+CloudWatch. A [VPC](https://docs.aws.amazon.com/vpc/latest/userguide/what-is-amazon-vpc.html) (Virtual Private
+Cloud) is our own network inside AWS, and it gives us both properties with three pieces:
 
-Delete resources in the order below - AWS blocks deletion of resources that other resources still depend on:
+- A **public subnet** has a route to an internet gateway: resources in it with a public IP address can be reached from
+  the internet. The load balancer and the NAT Gateway live here.
+- A **private subnet** has no route from the internet at all. Our tasks live here, with private IP addresses only.
+- A [NAT Gateway](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html) in a public subnet lets the
+  private subnets open connections to the internet. Answers come back the same way, but nobody outside can open a
+  connection to a task.
 
-1. ECS > Clusters > `embeddings-cluster` > Services > `embeddings-service` > Delete > check **Force delete service**
-2. ECS > Clusters > `embeddings-cluster` > Delete
-3. EC2 > Load Balancers > `embeddings-alb` > Delete
-4. EC2 > Target Groups > `embeddings-target-group` > Delete
-5. VPC > NAT Gateways > `embeddings-nat` > Delete, wait until status is `deleted`
-6. EC2 > Elastic IP addresses > select the EIP > Actions > Release
-7. VPC > Your VPCs > `embeddings-vpc` > Delete (removes IGW, subnets, route tables, security groups automatically)
-8. ECR > Repositories > `text-embeddings-inference` > Delete all images, then delete the repository
+Each kind of subnet comes twice, in two availability zones (separate data centers of the region). The load
+balancer requires subnets in at least two zones, and ECS spreads the tasks across them, so the service survives the
+loss of one zone. The traffic flows like this:
 
+| From | To | Path |
+|---|---|---|
+| users | load balancer | internet > internet gateway > load balancer in the public subnets |
+| load balancer | tasks | inside the VPC, port 8000 |
+| tasks | ECR, S3, Hugging Face Hub, CloudWatch | private subnet > NAT Gateway > internet gateway |
+| internet | tasks | no path |
 
-**Code:**
-- Your Python test script from section 5.3
+On top of the routes, [security groups](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html)
+act as a firewall around each resource. They are stateful: if a rule allows a request in, the answer is allowed out.
+A rule can name another security group as its source instead of IP addresses. That suits Fargate well, because a
+task gets a new IP address every time it starts: "the tasks accept port 8000 from anything in the load balancer's
+security group" stays true whatever the addresses are.
 
-**Proof of cleanup:**
-- Screenshot of the empty ECS cluster, or the Billing Dashboard showing $0 for ECS, EC2, and VPC.
+#### Exercise 3 (3 points)
+
+Build the network.
+
+1. Create the VPC with the wizard: VPC > Create VPC > VPC and more
+   ([docs](https://docs.aws.amazon.com/vpc/latest/userguide/create-vpc.html)). Settings: name tag auto-generation
+   `arxiv-search`, IPv4 CIDR `10.0.0.0/16`, 2 availability zones, 2 public and 2 private subnets, one NAT Gateway in a
+   single availability zone (the cheapest option), no VPC endpoints, DNS hostnames and DNS resolution on. The preview
+   on the right shows every resource the wizard creates.
+2. Look at what it created. In VPC > Route tables, check for each route table where the `0.0.0.0/0` route goes
+   and which subnets it is associated with.
+   Tip: the Resource map tab of the VPC shows the subnets, route tables and gateways as one picture.
+3. Create two security groups in this VPC (VPC > Security groups > Create security group), each with the default
+   outbound rule:
+   - `arxiv-search-alb`: inbound HTTP (port 80) from `0.0.0.0/0`;
+   - `arxiv-search-tasks`: inbound TCP port 8000 with the security group `arxiv-search-alb` as the source.
+4. In the report: a screenshot of the resource map, and answers: which traffic of our app goes through the NAT
+   Gateway? Someone learns the private IP address of one of your tasks: what are the two things that stop them from
+   sending a request to it?
+
+---
+
+## Load balancer and the ECS service
+
+An [Application Load Balancer](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/introduction.html)
+(ALB) gives the service one public address and spreads the requests across the tasks. It sends requests to a
+**target group**, the list of backends; with Fargate, every task has its own network interface, so the targets are
+IP addresses, and ECS adds and removes them as tasks start and stop. The target group also runs the
+[health checks](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html):
+it calls `/health` on every task and sends traffic only to the tasks that answer.
+
+ECS adds three terms on top of the task definition:
+
+- A **cluster** groups services and tasks. With Fargate there are no servers in it to manage.
+- A **task** is one running copy of a task definition, here one container with our app.
+- A **service** keeps a chosen number of tasks running: it replaces a task that crashes or fails its health checks,
+  and registers new tasks in the target group.
+
+A new task goes through several steps before it gets traffic: Fargate provisions it, pulls the image, starts the
+container, the app downloads the model and the index, `/health` starts answering, and the target group marks the
+task healthy after two successful checks. Until then the health checks fail, and without a
+**health check grace period** ECS would treat the task as broken and replace it, again and again. The grace period
+tells ECS to ignore failed health checks of a new task for a while.
+
+Two more settings come from how the ALB handles connections:
+
+- The ALB keeps idle connections to a task open for 60 seconds and reuses them for later requests. If the app closes
+  an idle connection sooner, a request the ALB sends at that moment fails with a 502 error. Uvicorn closes idle
+  connections after 5 seconds by default, so our Dockerfile starts it with `--timeout-keep-alive 65`; AWS
+  [recommends](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html)
+  an application idle timeout larger than the load balancer's.
+- When a task stops, the ALB stops sending it new requests and waits for the ones in progress. This
+  [deregistration delay](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html#deregistration-delay)
+  is 300 seconds by default, far more than our 150 ms requests need, and it would slow down every deployment and
+  scale-in.
+
+#### Exercise 4 (3 points)
+
+Run two tasks behind the load balancer and search through it.
+
+1. Create a target group (EC2 > Target groups > Create target group): target type IP addresses, name
+   `arxiv-search`, protocol HTTP, port 8000, VPC `arxiv-search-vpc`, health check path `/health`. In the advanced
+   health check settings set the healthy threshold to 2, the unhealthy threshold to 3, the timeout to 5 seconds and
+   the interval to 15 seconds. Do not register any targets. After creating it, set the deregistration delay to
+   15 seconds (Attributes > Edit).
+2. Create the load balancer (EC2 > Load balancers > Create load balancer > Application Load Balancer): name
+   `arxiv-search`, internet-facing, IPv4, VPC `arxiv-search-vpc`, both availability zones with their public subnets,
+   only the `arxiv-search-alb` security group (remove `default`), and a listener on HTTP port 80 that forwards to the
+   `arxiv-search` target group.
+3. Create the ECS cluster (ECS > Clusters > Create cluster): name `arxiv-search`, Fargate only. Leave Container
+   Insights off, it is billed separately.
+4. In the cluster, create a service: the `arxiv-search` task definition (latest revision), launch type Fargate,
+   service name `arxiv-search`, 2 desired tasks, the deployment circuit breaker with rollback on. Networking: VPC
+   `arxiv-search-vpc`, only the two private subnets, only the `arxiv-search-tasks` security group, public IP off.
+   Load balancing: the existing `arxiv-search` load balancer, the existing HTTP:80 listener and the existing
+   `arxiv-search` target group, health check grace period 60 seconds.
+5. Wait until the target group shows two healthy targets, then search through the DNS name of the load balancer:
+   ```bash
+   export ALB=http://<dns-name-of-the-load-balancer>
+   curl "$ALB/search?q=speculative+decoding&k=3"
+   curl "$ALB/version"
+   ```
+   Tip: if the tasks do not become healthy, the Deployments and events tab of the service and the logs of a
+   stopped task say why. `CannotPullContainerError` means a wrong image URI or no route to ECR; `exec format error`
+   means an image built for the wrong platform; a traceback at startup usually means a wrong `INDEX_URI` or a role
+   that cannot read the bucket; failed health checks with a running app usually mean the security groups.
+6. Find the startup times of your tasks in CloudWatch > Logs Insights, log group `/ecs/arxiv-search`:
+   ```text
+   fields @timestamp, @logStream, model_seconds, index_seconds, papers
+   | filter event = "startup"
+   | sort @timestamp desc
+   ```
+7. In the report: a screenshot of the target group with two healthy targets, the output of your search through the
+   load balancer, the startup times compared with the container on your laptop, and an answer: what would happen to
+   a task that needs 70 seconds to start if the health check grace period were 0?
+
+---
+
+## Scaling under load
+
+Two tasks are a fixed capacity. [Service auto scaling](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-auto-scaling.html)
+changes the number of tasks with the traffic. We use **target tracking**: we choose a metric and a target value, here
+the average CPU of the service and 50%, and the policy adds tasks when the metric is above the target and removes
+them when it is below. Scale-out reacts within a few minutes. Scale-in waits until the CPU has stayed below the
+target for about 15 minutes, so the service does not shrink between two bursts of traffic.
+
+To create the traffic, we use [Locust](https://docs.locust.io/en/stable/), a load testing tool in which simulated
+users are Python classes. In `app/locustfile.py` every user sends a search with a random query, waits 0.5-1.5
+seconds and repeats, so one user sends about 0.9 requests per second. On a laptop with the limits of our task (half a
+CPU, 1 GB), one container answered about 3 requests per second at 50% CPU, and at most about 5 per second; above that,
+requests wait in a queue and the latency grows.
+
+Latency can be measured in three places, and each one sees a different part of a request's life:
+
+- Locust measures what a user sees, including the round trip over the internet to `us-east-1`.
+- The ALB metric `TargetResponseTime` measures the time from the load balancer to the task and back.
+- The app logs `took_ms`, the time spent inside the search function.
+
+We look at the 95th percentile (p95): the latency that 95% of requests stay under. An average hides the slow
+requests, and the slow ones are what users complain about. The ALB metrics in
+[CloudWatch](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-metrics.html)
+support percentiles directly, and Logs Insights computes them from our JSON logs:
+
+```text
+filter event = "search"
+| stats count(*) as requests, pct(took_ms, 95) as p95_ms by bin(1m)
+```
+
+#### Exercise 5 (3 points)
+
+Let the service scale and load test it.
+
+1. In the service, set up service auto scaling: minimum 1 task, maximum 4, and a target tracking policy named
+   `cpu-50` on `ECSServiceAverageCPUUtilization` with the target value 50, a scale-out cooldown of 30 seconds and a
+   scale-in cooldown of 120 seconds.
+2. Before the test, predict: how many tasks would 20 users need to keep the CPU at 50%, and what will the policy do
+   with a maximum of 4?
+3. Run Locust on your laptop with the web UI and open [http://localhost:8089](http://localhost:8089):
+   ```bash
+   uv run locust -f app/locustfile.py --host $ALB
+   ```
+   Start with 3 users for 5 minutes, then switch to 20 users with a ramp up of 1 user per second for 10 minutes.
+   Tip: do not start with hundreds of users. One task saturates at about 5 requests per second, and when an overloaded
+   task answers the health checks too slowly, ECS replaces it in the middle of the test.
+4. In CloudWatch > Metrics, put on one graph with a 1-minute period: `HealthyHostCount` of the target group,
+   `CPUUtilization` of the ECS service and the p95 of `TargetResponseTime` of the load balancer. Run the Logs Insights
+   query above for the same time range.
+5. Stop Locust and watch the service scale in (you do not have to wait until the end).
+6. In the report: screenshots of the Locust charts and of the CloudWatch graph, and answers:
+   - How many tasks did the service run with 20 users, and how long did it take from the start of the 20 users to
+     each new healthy task? Compare it with your prediction.
+   - What were the p95 latencies from Locust, from the ALB and from the app with 20 users? Order them and explain the
+     differences.
+   - Why does scale-in wait much longer than scale-out?
+
+---
+
+## Deploying a new version
+
+A service update is a [rolling deployment](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-type-ecs.html):
+ECS starts tasks of the new revision next to the old ones (up to 200% of the desired count by default), waits until
+the target group marks them healthy, and only then drains and stops the old tasks. The number of healthy tasks never
+drops below 100%, so users see no downtime. If the new tasks keep failing, the
+[deployment circuit breaker](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-circuit-breaker.html)
+marks the deployment as failed and rolls the service back to the last revision that worked.
+
+#### Exercise 6 (optional)
+
+Release `v2` without downtime.
+
+1. Build and push the image as `v2`, with `--build-arg APP_VERSION=v2`.
+2. Create a new revision of the task definition with the `v2` image, and update the service to it.
+3. During the deployment, call `/version` in a loop and save what it returns:
+   ```bash
+   while true; do
+     curl -s --max-time 2 -w " %{http_code}\n" "$ALB/version"
+     sleep 0.5
+   done | tee deployment.log
+   ```
+4. In the report: when did the first `v2` answer come, how long did the service answer with both versions, and how
+   many requests failed? What would the circuit breaker do if `v2` had a wrong `INDEX_URI`?
+
+Bonus exercise, no points for it, do this if you want to.
+
+---
+
+## Cleanup
+
+Delete everything the same day you finish. AWS refuses to delete a resource that another one still uses, so go in
+this order:
+
+1. ECS > Clusters > arxiv-search > Services: delete the `arxiv-search` service (with force delete). Its scaling
+   policy goes with it.
+2. ECS > Clusters: delete the `arxiv-search` cluster.
+3. ECS > Task definitions > arxiv-search: deregister all revisions, then delete them.
+4. EC2 > Load balancers: delete `arxiv-search`. Then EC2 > Target groups: delete `arxiv-search`.
+5. VPC > NAT gateways: delete the NAT Gateway and wait until its state is `Deleted`. Then VPC > Elastic IPs:
+   release its address.
+6. VPC > Your VPCs: delete `arxiv-search-vpc`; this also deletes its subnets, route tables, internet gateway and
+   security groups.
+7. ECR > Repositories: delete `arxiv-search` together with its images.
+8. S3: empty and delete the bucket `arxiv-search-index-<account-id>`.
+9. CloudWatch > Log groups: delete `/ecs/arxiv-search`.
+
+Then check from the CLI that nothing is left. Every command should print an empty list:
+
+```bash
+aws ecs list-clusters --query "clusterArns"
+aws elbv2 describe-load-balancers --query "LoadBalancers[].LoadBalancerName"
+aws ec2 describe-nat-gateways --filter Name=state,Values=pending,available --query "NatGateways[].NatGatewayId"
+aws ec2 describe-addresses --query "Addresses[].PublicIp"
+aws ecr describe-repositories --query "repositories[].repositoryName"
+aws s3api list-buckets --query "Buckets[?starts_with(Name, 'arxiv-search')].Name"
+aws logs describe-log-groups --log-group-name-prefix /ecs/arxiv-search --query "logGroups[].logGroupName"
+```
+
+## Where to go next
+
+- [ECS Express Mode](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/express-service-overview.html)
+  creates the load balancer, the service and auto scaling for an image in one step. It needs IAM roles that a Learner
+  Lab cannot create.
+- [Graviton (ARM) tasks](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-arm64.html) cost about 20%
+  less than x86 and run images built for `linux/arm64`, which a Mac with Apple Silicon builds natively.
+  [Fargate Spot](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-capacity-providers.html) is
+  cheaper still, for tasks that can be interrupted.
+- An [S3 gateway endpoint](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html) is free and
+  keeps the traffic to S3 inside AWS, off the NAT Gateway. With the model stored in S3 or in the image, and interface
+  endpoints for ECR and CloudWatch, the tasks would not need the internet at all.
+- For millions of vectors, exact search gets too slow and approximate indexes take over: the
+  [DuckDB vss extension](https://duckdb.org/docs/stable/core_extensions/vss) (HNSW) or
+  [Amazon S3 Vectors](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors.html).
+
+## Lab assessment
+
+Send a report (PDF or Markdown) with the screenshots and answers asked for in Exercises 1-5, and in Exercise 6 if
+you did it. Add the output of the cleanup checks, which shows that no resources are left.
