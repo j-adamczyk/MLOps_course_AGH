@@ -1691,7 +1691,7 @@ wheels = [
 ]
 
 [[package]]
-name = "mlops-course-agh-lab-08"
+name = "mlops-course-agh-lab-04"
 version = "1.0.0"
 source = { virtual = "." }
 dependencies = [
