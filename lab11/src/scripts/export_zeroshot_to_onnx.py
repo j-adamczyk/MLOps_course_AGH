@@ -16,9 +16,10 @@ def export_zeroshot_to_onnx(settings: Settings) -> Path:
     model = AutoModelForSequenceClassification.from_pretrained(str(src_dir))
     model.eval()
 
-    dummy_text = "This lab is great."
-    dummy_hypothesis = "This text expresses positive sentiment."
-    inputs = tokenizer(dummy_text, dummy_hypothesis, return_tensors="pt")
+    # two pairs of different length: torch.export would fix a dimension of size 1 to a constant
+    dummy_texts = ["This lab is great.", "The deployment failed again and nobody knows why."]
+    dummy_hypotheses = ["This text expresses positive sentiment."] * 2
+    inputs = tokenizer(dummy_texts, dummy_hypotheses, padding=True, return_tensors="pt")
 
     onnx_path = Path(settings.onnx_model_path)
     print(f"Exporting model to {onnx_path}...")
@@ -29,13 +30,13 @@ def export_zeroshot_to_onnx(settings: Settings) -> Path:
             str(onnx_path),
             input_names=["input_ids", "attention_mask"],
             output_names=["logits"],
-            dynamic_axes={
+            # batch size and sequence length change from request to request
+            dynamic_shapes={
                 "input_ids": {0: "batch_size", 1: "sequence"},
                 "attention_mask": {0: "batch_size", 1: "sequence"},
-                "logits": {0: "batch_size"},
             },
-            opset_version=18,
-            dynamo=False,
+            # one file: the model is far below the 2 GB limit of a single ONNX file
+            external_data=False,
         )
 
     # Copy the fast tokenizer file next to the ONNX model so the runtime can load it

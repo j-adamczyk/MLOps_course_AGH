@@ -2,34 +2,46 @@
 name = "lab11-sentiment"
 version = "0.1.0"
 description = "Lab 11 - zero-shot sentiment classifier deployed to AWS Lambda via SAM"
-requires-python = ">=3.12"
+requires-python = "==3.12.*"
 dependencies = []
 
 [dependency-groups]
 integration = [
-    "ruff>=0.6",
-    "pytest>=8",
+    "ruff==0.17.8",
+    "pytest==9.2.0",
     {include-group = "inference"},
 ]
 deployment = [
-    "huggingface_hub>=0.24",
-    "transformers>=4.40",
-    "torch>=2.2",
-    "onnx>=1.16",
-    "boto3>=1.34",
-    "pydantic-settings>=2",
+    "huggingface-hub==2.8.0",
+    "transformers==5.27.1",
+    "torch==2.16.0",
+    "onnx==1.24.0",
+    # the ONNX exporter in PyTorch builds the graph with onnxscript
+    "onnxscript==0.7.2",
+    "boto3==1.45.5",
+    "pydantic-settings==2.16.4",
 ]
 inference = [
-    "onnxruntime>=1.18",
-    "tokenizers>=0.20",
-    "fastapi>=0.110",
-    "uvicorn>=0.30",
-    "mangum>=0.18",
-    "awslambdaric>=2.0",
-    "pydantic>=2",
-    "pydantic-settings>=2",
-    "numpy>=1.26",
+    "onnxruntime==1.32.0",
+    # transformers 5.27 needs tokenizers 0.23.x, and all groups share one lockfile
+    "tokenizers==0.23.3",
+    "fastapi==0.168.3",
+    "uvicorn==0.58.0",
+    "mangum==0.22.0",
+    "awslambdaric==4.2.3",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "numpy==2.5.5",
 ]
+
+[tool.uv.sources]
+# CPU-only torch: the export runs on CPU, so the CUDA libraries (several GB) are not needed
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.ruff]
 line-length = 100

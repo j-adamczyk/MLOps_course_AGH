@@ -22,44 +22,9 @@ Before starting this lab, ensure you have:
 
 ## Architecture
 
-Code pushed to GitHub triggers the CI/CD workflow, which runs lint and tests, downloads the zero-shot model from HuggingFace Hub, exports it to ONNX, builds and pushes the Docker image to ECR, and deploys it as a Lambda function fronted by API Gateway.
+A run of the CI/CD workflow, started with the `Run workflow` button, runs lint and tests, downloads the zero-shot model from HuggingFace Hub, exports it to ONNX, builds and pushes the Docker image to ECR, and deploys it as a Lambda function fronted by API Gateway.
 
-```mermaid
-flowchart TD
-    Dev((Developer))
-    Repo[GitHub repository]
-    Actions["GitHub Actions<br/>ci_cd_workflow.yaml"]
-
-    subgraph CI["integration job"]
-        Lint["ruff check + pytest"]
-    end
-
-    subgraph CD["deployment job"]
-        Download["download model<br/>from HF Hub"]
-        Export["export to ONNX"]
-        Build["docker build"]
-        Push["docker push"]
-        Deploy["sam deploy<br/>(CloudFormation stack)"]
-    end
-
-    HF[("HuggingFace Hub<br/>zero-shot NLI model")]
-    ECR[("ECR<br/>Docker images")]
-    Lambda["AWS Lambda<br/>sentiment_app.app.handler"]
-    APIGW["API Gateway<br/>POST /predict"]
-    Client((Client))
-
-    Dev -->|git push / dispatch| Repo
-    Repo --> Actions
-    Actions --> CI
-    Actions --> CD
-    Download --> HF
-    Build --> Push
-    Push --> ECR
-    Deploy --> Lambda
-    Lambda -.->|pulls image on cold start| ECR
-    Client -->|HTTP POST| APIGW
-    APIGW --> Lambda
-```
+![You start the workflow in GitHub Actions. The integration job runs uv sync, ruff check and pytest; only when it passes, the deployment job takes the AWS keys from the repository secrets, downloads the zero-shot NLI model from the Hugging Face Hub, exports it to ONNX, builds the Docker image and pushes it to ECR, and runs sam deploy. sam deploy creates the CloudFormation stack sentiment-app-stack in us-east-1 with an HTTP API and a Lambda function that runs FastAPI with the ONNX model from the ECR image under the LabRole role. A client sends POST /predict with curl to the HTTP API, which invokes the Lambda function.](images/architecture.svg)
 
 ---
 
@@ -321,10 +286,10 @@ jobs:
    steps:
      - name: Checkout code repo
        # given: checks out your repository code so the workflow can access it
-       uses: actions/checkout@v4
+       uses: actions/checkout@v7
 
      - name: Setup uv
-       uses: astral-sh/setup-uv@v7
+       uses: astral-sh/setup-uv@v10.4.2
 
      - name: Install dependencies
        # TODO: sync ONLY the `integration` group dependencies
@@ -335,7 +300,7 @@ jobs:
 
    > **Note on repo layout.** `working-directory: lab11` assumes the course-repo structure (workflow at repo root, lab code under `lab11/`). If you copied only the lab files into a flat private repo (everything at the root, no `lab11/` subfolder), remove the entire `defaults:` block - otherwise every step fails with `No such file or directory ... /lab11`. Adjust to match wherever your `pyproject.toml`, `Dockerfile`, `tests/`, `scripts/`, `src/`, `sentiment_app/`, and `sam-template.yaml` actually live.
 
-   > **Note on action pinning:** `uses: actions/checkout@v4` and `uses: astral-sh/setup-uv@v7` use floating major-version tags. This is acceptable for this lab. Production pipelines should pin to a full commit SHA to make builds reproducible and protect against tag movement.
+   > **Note on action pinning:** `uses: actions/checkout@v7` uses a floating major-version tag, which can be moved to another commit; `astral-sh/setup-uv` publishes only full versions such as `v10.4.2` for this reason. This is acceptable for this lab. Production pipelines should pin to a full commit SHA to make builds reproducible and protect against tag movement.
 
 2. **Workflow contexts.** GitHub Actions exposes several "contexts" - dynamic values you can reference with `${{ ... }}`. Three of them are useful in this workflow. Add the `Show run info` and `Show region` example steps to the `integration` job, place them _above_ the `Checkout code repo` step, so the run logs print the commit SHA and the configured region before any work starts.
 
@@ -394,7 +359,7 @@ if __name__ == "__main__":
    prepare_model_from_hf(Settings())
 ```
 
-2. **Read `lab11/src/scripts/export_zeroshot_to_onnx.py`.** Loads the local model, runs `torch.onnx.export` with dynamic axes for `(batch_size, sequence)`, copies `tokenizer.json` next to the ONNX file so the runtime can use `tokenizers.Tokenizer.from_file` (no `transformers` dependency at inference time).
+2. **Read `lab11/src/scripts/export_zeroshot_to_onnx.py`.** Loads the local model, runs [`torch.onnx.export`](https://docs.pytorch.org/docs/stable/onnx_export.html), which captures the model graph with `torch.export` and translates it into ONNX, with dynamic `(batch_size, sequence)` shapes, copies `tokenizer.json` next to the ONNX file so the runtime can use `tokenizers.Tokenizer.from_file` (no `transformers` dependency at inference time).
 
 ```python
 import shutil
@@ -415,9 +380,10 @@ def export_zeroshot_to_onnx(settings: Settings) -> Path:
    model = AutoModelForSequenceClassification.from_pretrained(str(src_dir))
    model.eval()
 
-   dummy_text = "This lab is great."
-   dummy_hypothesis = "This text expresses positive sentiment."
-   inputs = tokenizer(dummy_text, dummy_hypothesis, return_tensors="pt")
+   # two pairs of different length: torch.export would fix a dimension of size 1 to a constant
+   dummy_texts = ["This lab is great.", "The deployment failed again and nobody knows why."]
+   dummy_hypotheses = ["This text expresses positive sentiment."] * 2
+   inputs = tokenizer(dummy_texts, dummy_hypotheses, padding=True, return_tensors="pt")
 
    onnx_path = Path(settings.onnx_model_path)
    print(f"Exporting model to {onnx_path}...")
@@ -428,13 +394,13 @@ def export_zeroshot_to_onnx(settings: Settings) -> Path:
            str(onnx_path),
            input_names=["input_ids", "attention_mask"],
            output_names=["logits"],
-           dynamic_axes={
+           # batch size and sequence length change from request to request
+           dynamic_shapes={
                "input_ids": {0: "batch_size", 1: "sequence"},
                "attention_mask": {0: "batch_size", 1: "sequence"},
-               "logits": {0: "batch_size"},
            },
-           opset_version=18,
-           dynamo=False,
+           # one file: the model is far below the 2 GB limit of a single ONNX file
+           external_data=False,
        )
 
    src_tokenizer = src_dir / "tokenizer.json"
@@ -455,12 +421,12 @@ if __name__ == "__main__":
 
 ```Dockerfile
 # Dockerfile
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+FROM ghcr.io/astral-sh/uv:python3.12-trixie-slim AS builder
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --group inference --no-install-project
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
@@ -481,11 +447,11 @@ deployment:
  steps:
     # Pulls your repo onto the runner so later steps see `pyproject.toml`, `Dockerfile`, scripts.
    - name: Checkout code repo
-     uses: actions/checkout@v4
+     uses: actions/checkout@v7
 
     # Reads the secrets you saved in step 6 of Exercise 1 and exports them as env vars so every later AWS call (`aws ...`, `docker push` to ECR, `sam deploy`) is authenticated.
    - name: Configure AWS credentials
-     uses: aws-actions/configure-aws-credentials@v4
+     uses: aws-actions/configure-aws-credentials@v6
      with:
        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -494,9 +460,9 @@ deployment:
 
     # Installs the `uv` binary on the runner (runners are blank Ubuntu by default).
    - name: Setup uv
-     uses: astral-sh/setup-uv@v7
+     uses: astral-sh/setup-uv@v10.4.2
 
-    # pulls `transformers`, `torch`, `onnx`, `huggingface_hub` (heavy, only needed for the build phase, not for the Lambda image).
+    # pulls `transformers`, `torch`, `onnx`, `onnxscript`, `huggingface_hub` (heavy, only needed for the build phase, not for the Lambda image).
    - name: Install deployment dependencies
      # TODO: sync ONLY the `deployment` group dependencies
 
