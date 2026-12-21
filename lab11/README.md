@@ -8,6 +8,8 @@ We will use GitHub Actions for implementing CI/CD pipelines due to their simplic
 popularity. Prior to deployment itself, we will use ONNX tools to compile and optimize
 our model. And AWS SAM (Serverless Application Model) for deployment configuration and execution.
 
+![You start the workflow in GitHub Actions. The integration job runs uv sync, ruff check and pytest; only when it passes, the deployment job takes the AWS keys from the repository secrets, downloads the zero-shot NLI model from the Hugging Face Hub, exports it to ONNX, builds the Docker image and pushes it to ECR, and runs sam deploy. sam deploy creates the CloudFormation stack sentiment-app-stack in us-east-1 with an HTTP API and a Lambda function that runs FastAPI with the ONNX model from the ECR image under the LabRole role. A client sends POST /predict with curl to the HTTP API, which invokes the Lambda function.](images/architecture.svg)
+
 **Learning Plan**
 1. GitHub Actions workflows
 2. CI/CD pipelines for Python applications
