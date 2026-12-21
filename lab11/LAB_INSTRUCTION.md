@@ -6,8 +6,8 @@
 - [2. Project setup](#2-project-setup) - Exercise 1
 - [3. CI pipeline](#3-ci-pipeline) - Exercise 2
 - [4. Optimization & containerization](#4-optimization--containerization) - Exercise 3
-- [5. Continuous deployment (AWS)](#5-continuous-deployment-aws) - Exercise 4
-- [Grading](#grading-10-points)
+- [5. Continuous deployment (AWS)](#5-continuous-deployment-aws) - Exercises 4-5
+- [Grading](#grading-15-points)
 
 ## Prerequisites
 
@@ -186,7 +186,7 @@ jobs:
 
 The lab ships ready-made application code, helper scripts, infrastructure templates, and tests under `lab11/`. You will read those, not write them. The only file you author from scratch is `.github/workflows/ci_cd_workflow.yaml` (Exercises 2 to 4). This section gets your local environment, AWS account, and GitHub repository ready to run that workflow.
 
-### Exercise 1 (1 point)
+### Exercise 1 (3 points)
 
 `git clone` the course repository and work directly in `lab11/`. The workflow file you will create lives at the repository root (`.github/workflows/ci_cd_workflow.yaml`) and uses `working-directory: lab11` so all commands run inside the lab folder.
 
@@ -259,7 +259,7 @@ The lab ships ready-made application code, helper scripts, infrastructure templa
 
 We create a GitHub Actions workflow to automate integration checks (lint + tests) on demand.
 
-### Exercise 2 (2 points)
+### Exercise 2 (3 points)
 
 You will build the `integration` job of the CI/CD workflow so that `ruff check` and `pytest` run automatically every time the pipeline is triggered. The lab ships ready code under `lab11/`; your job in this exercise is to wire up the workflow that runs the checks against that code. This assumes Exercise 1 is complete and your repository is connected to GitHub.
 
@@ -511,9 +511,9 @@ You should see at least one image tagged with the commit SHA from your latest ru
 
 The lab ships the SAM template plus three bash helpers under `lab11/scripts/`. You will read them and reference them from your workflow. The defaults assume **AWS Academy Learner Lab** (region `us-east-1`, the pre-provisioned `LabRole`, and short-lived session tokens). Personal-account paths are called out inline.
 
-### Exercise 4 (4 points)
+### Exercise 4 (3 points)
 
-You will append the final steps to the `deployment` job: rollback recovery, role resolution, `sam deploy`, and a verification curl. This builds on Exercise 3.
+You will append the final steps to the `deployment` job: rollback recovery, role resolution and `sam deploy`. This builds on Exercise 3.
 
 1. **Read `lab11/sam-template.yaml`.** Defines the Lambda function and HTTP API. `MemorySize: 2048` gives the runtime headroom for the ONNX session; `Timeout: 60` covers cold-start model loading (image pull + onnxruntime session init for the ~700 MB `deberta-v3-base-zeroshot-v2.0` ONNX file typically takes 20-40 s).
 
@@ -653,35 +653,40 @@ You will append the final steps to the `deployment` job: rollback recovery, role
        LAMBDA_ROLE_ARN: ${{ steps.lambda_role.outputs.role_arn }}
    ```
 
-6. **Verify.** Trigger the workflow and wait for the `deployment` job to finish.
-    - The `Deploy with AWS SAM` step prints the stack outputs at the end, including `ApiUrl`. Copy it.
+### Exercise 5 (3 points)
 
-    - Send a request:
+You will check that the deployed API answers requests. This builds on Exercise 4.
+
+1. **Run the workflow.** Trigger the workflow and wait for the `deployment` job to finish. The `Deploy with AWS SAM` step prints the stack outputs at the end, including `ApiUrl`. Copy it.
+
+2. **Send a request:**
    ```bash
    curl -X POST <YOUR_API_URL> \
      -H "Content-Type: application/json" \
      -d '{"text": "MLOps is amazing!"}'
    ```
-       
-   - The response should be one of the default labels:
-       ```json
-       {"label": "positive"}
-       ```
+   The response should be one of the default labels:
+   ```json
+   {"label": "positive"}
+   ```
 
-       > **Note on cold start:** First request after deploy may take 30-60 seconds while Lambda pulls the image and loads the ONNX model. If your first curl times out, retry once or twice. Subsequent requests within ~5 minutes will be fast (warm container).
+   > **Note on cold start:** First request after deploy may take 30-60 seconds while Lambda pulls the image and loads the ONNX model. If your first curl times out, retry once or twice. Subsequent requests within ~5 minutes will be fast (warm container).
 
-    - Capture a screenshot of the green workflow run and the successful curl output. Both are required for grading.
+3. **Capture a screenshot** of the green workflow run and the successful curl output. Both are required for grading.
 
-## Grading [10 points]
+## Grading [15 points]
 
-### Exercise 1 - Setup (1 point)
+### Exercise 1 - Setup (3 points)
 
-- environment configured (AWS CLI, GitHub secrets, ECR repo); ruff fixes committed; pytest green locally (1 pt)
+- environment configured: AWS CLI, GitHub secrets, ECR repository (1 pt)
+- ruff fixes committed (1 pt)
+- pytest green locally (1 pt)
 
-### Exercise 2 - Integration job (2 points)
+### Exercise 2 - Integration job (3 points)
 
-- workflow file at `.github/workflows/ci_cd_workflow.yaml` (1 pt)
-- `integration` job runs green (ruff + pytest) (1 pt)
+- workflow file at `.github/workflows/ci_cd_workflow.yaml`, triggered by `workflow_dispatch` (1 pt)
+- `ruff check` step passes in the `integration` job (1 pt)
+- `pytest` step passes in the `integration` job (1 pt)
 
 ### Exercise 3 - Deployment artifacts (3 points)
 
@@ -689,18 +694,21 @@ You will append the final steps to the `deployment` job: rollback recovery, role
 - Docker build using provided `Dockerfile` (1 pt)
 - image pushed to ECR with `github.sha` tag (1 pt)
 
-### Exercise 4 - Lambda deploy + verify (4 points)
+### Exercise 4 - Lambda deploy (3 points)
 
-Steps 1-4 are read-only (study the SAM template + bash scripts); the graded work is in step 5 (`Append the deploy steps`) and step 6 (`Verify`).
+- rollback recovery + role resolution wired (using bash scripts) (1 pt)
+- `sam deploy` step wired with the image URI and the role ARN (1 pt)
+- `sam deploy` succeeds end-to-end (1 pt)
 
-- step **5.1 + 5.2** - rollback recovery + role resolution wired (using bash scripts) (1 pt)
-- step **5.3** - `sam deploy` succeeds end-to-end (1 pt)
-- step **6a** - API URL captured from job output (1 pt)
-- step **6b-d** - curl returns valid prediction; screenshot of green run + curl output captured (1 pt)
+### Exercise 5 - Verify (3 points)
+
+- API URL taken from the job output (1 pt)
+- curl returns a valid prediction (1 pt)
+- screenshot of the green run + curl output captured (1 pt)
 
 ---
 
-## Cleanup (required after grading)
+## Cleanup
 
 After your screenshots are captured and the lab is graded, **delete the AWS resources you created** to avoid leftover state and (on personal accounts) ongoing charges. Lambda + API Gateway with no traffic costs almost nothing, but the ECR image (~700 MB) and the CloudWatch log group accumulate cost over time.
 

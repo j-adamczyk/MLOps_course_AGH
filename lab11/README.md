@@ -26,3 +26,8 @@ our model. And AWS SAM (Serverless Application Model) for deployment configurati
 **Lab**
 
 See [lab instruction](LAB_INSTRUCTION.md).
+Laboratory is worth 15 points.
+
+**Homework**
+
+There is no homework for this lab.
